@@ -37,6 +37,22 @@ final class HTTPLogger {
         loadFromDisk()
     }
 
+    @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
+    nonisolated private static let diskQueue = DispatchQueue(label: "com.markschmidt.slowfeed-client.http-logger-disk", qos: .utility)
+
+    nonisolated private static let redactedHeaderNames: Set<String> = [
+        "x-session-id", "authorization", "cookie", "set-cookie",
+    ]
+
+    nonisolated private static func redactHeaders(_ headers: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        out.reserveCapacity(headers.count)
+        for (k, v) in headers {
+            out[k] = redactedHeaderNames.contains(k.lowercased()) ? "••••••••" : v
+        }
+        return out
+    }
+
     func log(
         method: String,
         url: URL,
@@ -53,10 +69,10 @@ final class HTTPLogger {
             timestamp: Date(),
             method: method,
             url: url.absoluteString,
-            requestHeaders: requestHeaders,
+            requestHeaders: Self.redactHeaders(requestHeaders),
             requestBody: formatBody(requestBody),
             responseStatus: responseStatus,
-            responseHeaders: formatHeaders(responseHeaders),
+            responseHeaders: Self.redactHeaders(formatHeaders(responseHeaders)),
             responseBody: formatBody(responseBody),
             duration: duration,
             error: error
@@ -77,22 +93,34 @@ final class HTTPLogger {
     @MainActor
     func clear() {
         entries.removeAll()
-        saveToDisk()
+        saveToDisk(immediate: true)
     }
 
-    private func saveToDisk() {
-        let entriesToSave = entries
-        Task.detached(priority: .utility) {
-            do {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(entriesToSave)
-                let url = Self.storageURL
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-            } catch {
-                Self.logger.error("Failed to save HTTP logs: \(error.localizedDescription)")
+    @MainActor
+    private func saveToDisk(immediate: Bool = false) {
+        pendingSaveTask?.cancel()
+        let writeNow: @Sendable ([HTTPLogEntry]) -> Void = { snapshot in
+            Self.diskQueue.async {
+                do {
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    let data = try encoder.encode(snapshot)
+                    let url = Self.storageURL
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: url, options: .atomic)
+                } catch {
+                    Self.logger.error("Failed to save HTTP logs: \(error.localizedDescription)")
+                }
             }
+        }
+        if immediate {
+            writeNow(entries)
+            return
+        }
+        pendingSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            writeNow(entries)
         }
     }
 

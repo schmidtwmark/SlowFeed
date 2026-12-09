@@ -64,7 +64,7 @@ extension String {
     /// Parsed manually (not AttributedString(markdown:)) so no other
     /// Markdown-ish syntax in user text gets accidentally interpreted.
     private nonisolated static let markdownLinkRegex =
-        try? NSRegularExpression(pattern: #"\[([^\[\]]+)\]\((https?://[^\s)]+)\)"#)
+        try? NSRegularExpression(pattern: #"\[([^\[\]]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)"#)
 
     private nonisolated static func computeLinkified(_ string: String) -> AttributedString {
         guard !string.isEmpty else { return AttributedString(string) }

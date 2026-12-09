@@ -13,7 +13,13 @@ var SlowfeedRules = (function () {
   // deep-links (which point at /r/<sub>/comments/<id>/...) still open.
   function reddit(path) {
     if (path.includes("/comments/")) return { block: false };
-    if (path === "/" || /^\/r\/[^/]+/.test(path)) return { block: true };
+    if (
+      path === "/" ||
+      /^\/(?:best|hot|new|top|rising|popular)(?:\/|$)/.test(path) ||
+      /^\/r\/[^/]+/.test(path)
+    ) {
+      return { block: true };
+    }
     return { block: false };
   }
 

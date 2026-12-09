@@ -105,16 +105,14 @@ const NAMED_ENTITIES: Record<string, string> = {
   apos: "'",
 };
 
+function safeFromCodePoint(code: number): string {
+  return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+}
+
 function decodeHTMLEntities(s: string): string {
   return s
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeFromCodePoint(parseInt(dec, 10)))
     // Named entities. `&amp;` decodes here too — as the map is applied in a
     // single pass, `&amp;ndash;` correctly yields the literal text "&ndash;"
     // rather than double-decoding into an en dash.
@@ -235,9 +233,10 @@ function itemToDigestPost(feed: RSSFeed, raw: ParsedItem): DigestPost {
   const strippedBody = stripHtml(fullHTML) || raw.contentSnippet?.trim() || '';
   const { text: textBody, links } = extractBracketLinks(strippedBody);
   const author = decodeHTMLEntities((raw.creator?.trim() || raw.author?.trim() || feed.title));
-  const published = raw.isoDate ? new Date(raw.isoDate)
+  const rawDate = raw.isoDate ? new Date(raw.isoDate)
     : raw.pubDate ? new Date(raw.pubDate)
     : new Date();
+  const published = isNaN(rawDate.getTime()) ? new Date() : rawDate;
   const headerImage = extractFirstImageURL(fullHTML);
 
   return {
@@ -290,6 +289,8 @@ export async function pollRSS(): Promise<DigestPost[]> {
 
   logger.info(`Polling RSS (${feeds.length} feeds)...`);
   const results: DigestPost[] = [];
+  let failedFeeds = 0;
+  let lastFeedError = '';
 
   for (const feed of feeds) {
     try {
@@ -318,6 +319,7 @@ export async function pollRSS(): Promise<DigestPost[]> {
       const parsedTitle = (parsed.title || '').trim();
       if (parsedTitle && feed.title === provisionalTitle(feed.feedUrl)) {
         await updateFeed(feed.id, { title: parsedTitle });
+        feed.title = parsedTitle;
         logger.info(`RSS: upgraded title for ${feed.feedUrl} -> ${parsedTitle}`);
       }
 
@@ -333,8 +335,14 @@ export async function pollRSS(): Promise<DigestPost[]> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn(`RSS feed ${feed.feedUrl} failed: ${msg}`);
+      failedFeeds++;
+      lastFeedError = `${feed.title}: ${msg}`;
       // Continue with other feeds.
     }
+  }
+
+  if (failedFeeds === feeds.length && feeds.length > 0) {
+    throw new Error(`All ${feeds.length} RSS feed(s) failed to poll (last error — ${lastFeedError})`);
   }
 
   // Reverse-chronological so the digest list reads newest-first.

@@ -125,12 +125,20 @@ export async function ocrImages(urls: string[]): Promise<Map<string, string>> {
       try {
         const buf = await downloadImage(url);
         if (!buf) continue;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
         const recognition = await Promise.race([
           worker.recognize(buf),
-          new Promise<null>(resolve => setTimeout(() => resolve(null), PER_IMAGE_TIMEOUT_MS)),
+          new Promise<null>(resolve => {
+            timeoutId = setTimeout(() => resolve(null), PER_IMAGE_TIMEOUT_MS);
+          }),
         ]);
+        if (timeoutId) clearTimeout(timeoutId);
         if (!recognition) {
-          logger.debug(`OCR timed out for ${url}`);
+          logger.debug(`OCR timed out for ${url}; recycling worker`);
+          // A hung recognize() stays queued inside the single-threaded worker
+          // and stalls every subsequent image unless we terminate and recreate it.
+          await worker.terminate().catch(() => {});
+          worker = await createWorker('eng', undefined, { cachePath: os.tmpdir() });
           continue;
         }
         const text = recognition.data.confidence >= MIN_CONFIDENCE

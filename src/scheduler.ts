@@ -12,6 +12,7 @@ import { pollMastodon } from './sources/mastodon.js';
 import { pollRSS } from './sources/rss.js';
 import { getEnabledSchedules, scheduleToCron } from './schedules.js';
 import { filterNewPosts, createDigest, createErrorDigest, pruneOldDigests } from './digest.js';
+import { cleanupExpiredChallenges } from './webauthn.js';
 import type { PollSchedule, PollRun, SourceType, DigestPost } from './types/index.js';
 
 // Map of schedule ID to cron job
@@ -106,9 +107,10 @@ function getSourcePollFn(source: SourceType): () => Promise<DigestPost[]> {
 
 // Run a scheduled poll for specific sources
 async function runScheduledPoll(schedule: PollSchedule): Promise<PollRun | null> {
-  // Check if a poll is already running - skip to avoid duplicate poll runs
+  // If a poll is already running, queue one pending schedule rather than dropping it.
   if (pollRunLock) {
-    logger.info(`Skipping poll "${schedule.name}" - another poll is already running`);
+    logger.info(`Queueing poll "${schedule.name}" - another poll is already running`);
+    pendingPollSchedule = schedule;
     return null;
   }
 
@@ -122,14 +124,15 @@ async function runScheduledPoll(schedule: PollSchedule): Promise<PollRun | null>
 
   logger.info(`Running scheduled poll "${schedule.name}" for sources: ${schedule.sources.join(', ')}`);
 
-  // Create a poll run record
-  const pollRun = await createPollRun(schedule);
-  logger.info(`Created poll run #${pollRun.id}`);
-
+  let pollRun: PollRun | null = null;
   let hasError = false;
   let hasContent = false;
 
   try {
+    // Create a poll run record inside try/finally so a DB error can't stick pollRunLock.
+    pollRun = await createPollRun(schedule);
+    logger.info(`Created poll run #${pollRun.id}`);
+
     // Poll each source in the schedule
     for (const source of schedule.sources) {
       const sourceStatus = pollStatus.get(source);
@@ -192,14 +195,23 @@ async function runScheduledPoll(schedule: PollSchedule): Promise<PollRun | null>
 
     return hasContent ? pollRun : null;
   } catch (err) {
-    await completePollRun(pollRun.id, 'failed');
+    if (pollRun) {
+      await completePollRun(pollRun.id, 'failed').catch(() => {});
+    }
     throw err;
   } finally {
     if (status) {
       status.isRunning = false;
     }
-    // Release lock
+    // Release lock and drain any queued schedule
     pollRunLock = false;
+    const next = pendingPollSchedule;
+    pendingPollSchedule = null;
+    if (next) {
+      void runScheduledPoll(next).catch(err => {
+        logger.error(`Queued poll "${next.name}" failed:`, err);
+      });
+    }
   }
 }
 
@@ -211,9 +223,11 @@ async function runPrune(): Promise<void> {
   // Drop stale OCR cache rows. Kept longer than the digests themselves so a
   // re-poll of a still-live image doesn't have to redo the recognition.
   await pruneOldOCR(config.feed_ttl_days * 2);
+  await query(`DELETE FROM sessions WHERE expires_at < NOW()`);
+  await cleanupExpiredChallenges();
 }
 
-export async function startScheduler(): Promise<void> {
+export async function startScheduler(options: { runInitialPoll?: boolean } = {}): Promise<void> {
   // Stop any existing jobs first
   stopScheduler();
 
@@ -229,6 +243,26 @@ export async function startScheduler(): Promise<void> {
   for (const schedule of schedules) {
     const cronExpr = scheduleToCron(schedule);
 
+    // Create the cron job with timezone support; isolate bad rows so one
+    // invalid timezone can't brick all other schedules or crash boot.
+    let job: cron.ScheduledTask;
+    try {
+      job = cron.schedule(
+        cronExpr,
+        () => {
+          void runScheduledPoll(schedule).catch(err => {
+            logger.error(`Scheduled poll "${schedule.name}" threw:`, err);
+          });
+        },
+        {
+          timezone: schedule.timezone,
+        }
+      );
+    } catch (err) {
+      logger.error(`Skipping schedule "${schedule.name}" (id ${schedule.id}) — invalid cron/timezone (${cronExpr}, ${schedule.timezone}):`, err);
+      continue;
+    }
+
     // Create schedule status entry
     scheduleStatus.set(schedule.id, {
       scheduleId: schedule.id,
@@ -238,39 +272,28 @@ export async function startScheduler(): Promise<void> {
       isRunning: false,
     });
 
-    // Create the cron job with timezone support
-    const job = cron.schedule(
-      cronExpr,
-      () => {
-        runScheduledPoll(schedule);
-      },
-      {
-        timezone: schedule.timezone,
-      }
-    );
-
     scheduleJobs.set(schedule.id, job);
     logger.info(`Schedule "${schedule.name}" registered: ${cronExpr} (${schedule.timezone})`);
   }
 
   // Prune old items: daily at 3 AM
   pruneJob = cron.schedule('0 3 * * *', () => {
-    runPrune();
+    void runPrune().catch(err => {
+      logger.error('Prune job failed:', err);
+    });
   });
   logger.info('Prune job scheduled: daily at 3 AM');
 
-  // Run initial poll for all sources if there are schedules
-  // Skip if SKIP_INITIAL_POLL is set (useful for development)
-  if (schedules.length > 0 && !process.env.SKIP_INITIAL_POLL) {
+  // Run initial poll ONLY on process boot (not on settings/schedule saves),
+  // and fire-and-forget so startup never blocks or crashes the HTTP server.
+  if (options.runInitialPoll && schedules.length > 0 && !process.env.SKIP_INITIAL_POLL) {
     logger.info('Running initial poll on startup...');
-    // Collect all unique sources from all schedules
     const allSources = new Set<SourceType>();
     for (const schedule of schedules) {
       for (const source of schedule.sources) {
         allSources.add(source);
       }
     }
-    // Run poll for each unique source (use first schedule as reference)
     const dummySchedule: PollSchedule = {
       id: 0,
       name: 'Initial Poll',
@@ -282,8 +305,10 @@ export async function startScheduler(): Promise<void> {
       created_at: new Date(),
       updated_at: new Date(),
     };
-    await runScheduledPoll(dummySchedule);
-  } else if (process.env.SKIP_INITIAL_POLL) {
+    void runScheduledPoll(dummySchedule).catch(err => {
+      logger.error('Initial poll failed:', err);
+    });
+  } else if (options.runInitialPoll && process.env.SKIP_INITIAL_POLL) {
     logger.info('Skipping initial poll (SKIP_INITIAL_POLL is set)');
   }
 }
@@ -307,8 +332,8 @@ export function stopScheduler(): void {
 
 export async function restartScheduler(): Promise<void> {
   stopScheduler();
-  await loadConfig();
-  await startScheduler();
+  await loadConfig(true);
+  await startScheduler({ runInitialPoll: false });
 }
 
 // Manual trigger: run a specific schedule
@@ -412,25 +437,7 @@ export async function triggerMainPoll(): Promise<PollRun | null> {
     updated_at: new Date(),
   };
 
-  const pollRun = await createPollRun(manualSchedule);
-  logger.info(`Created manual poll run #${pollRun.id}`);
-
-  let hasContent = false;
-  let hasError = false;
-
-  // Poll each source
-  for (const source of sources) {
-    try {
-      await triggerSourcePoll(source, pollRun.id);
-      hasContent = true;
-    } catch {
-      hasError = true;
-    }
-  }
-
-  // Mark poll run as completed
-  await completePollRun(pollRun.id, hasError ? 'failed' : 'completed');
-  logger.info(`Manual poll completed (run #${pollRun.id})`);
-
-  return hasContent ? pollRun : null;
+  // Route through runScheduledPoll so manual polls respect pollRunLock and
+  // create error digests consistently.
+  return runScheduledPoll(manualSchedule);
 }

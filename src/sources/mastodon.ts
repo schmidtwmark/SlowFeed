@@ -200,6 +200,7 @@ async function fetchContext(
         Authorization: `Bearer ${accessToken}`,
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
       logger.debug(`Mastodon context fetch failed for ${statusId}: ${response.status}`);
@@ -281,6 +282,7 @@ export async function pollMastodon(): Promise<DigestPost[]> {
         Authorization: `Bearer ${config.mastodon_access_token}`,
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(15_000),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

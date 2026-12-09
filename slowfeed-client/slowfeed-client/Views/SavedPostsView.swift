@@ -6,11 +6,16 @@ struct SavedPostsView: View {
     @State private var viewerImages: [PostMedia] = []
     @State private var viewerIndex: Int = 0
     @State private var showViewer = false
+    @State private var readerPost: DigestPost?
 
     private func openImageViewer(images: [PostMedia], index: Int) {
         viewerImages = images
         viewerIndex = index
-        withAnimation(.spring(duration: 0.4, bounce: 0.15)) { showViewer = true }
+        #if os(iOS)
+        showViewer = true
+        #else
+        withAnimation(.easeOut(duration: 0.22)) { showViewer = true }
+        #endif
     }
 
     var body: some View {
@@ -52,11 +57,19 @@ struct SavedPostsView: View {
                                 .padding(.horizontal)
                                 .padding(.top, 8)
 
-                                if saved.source == .bluesky {
+                                if saved.source == .bluesky || saved.source == .mastodon {
                                     // Includes its own trailing Divider
                                     BlueskyThreadedView(posts: [saved.post], source: saved.source, digestId: nil, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
                                 } else {
-                                    PostView(post: saved.post, source: saved.source, digestId: nil, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
+                                    PostView(
+                                        post: saved.post,
+                                        source: saved.source,
+                                        digestId: nil,
+                                        imageNamespace: imageNamespace,
+                                        onSelectImage: openImageViewer,
+                                        quotedPost: saved.post.quotedPost,
+                                        onOpenReader: saved.source == .rss ? { readerPost = $0 } : nil
+                                    )
                                     Divider()
                                 }
                             }
@@ -64,19 +77,45 @@ struct SavedPostsView: View {
                     }
                 }
             }
-            .allowsHitTesting(!showViewer)
+            .allowsHitTesting(!showViewer && readerPost == nil)
 
+            #if os(macOS)
             if showViewer {
                 ImageViewerOverlay(
                     images: viewerImages,
                     currentIndex: $viewerIndex,
                     namespace: imageNamespace,
                     onDismiss: {
-                        withAnimation(.spring(duration: 0.4, bounce: 0.15)) { showViewer = false }
+                        withAnimation(.easeOut(duration: 0.18)) { showViewer = false }
                     }
                 )
             }
+
+            // macOS: full-pane overlay (never push WKWebView onto NavigationStack).
+            if let readerPost {
+                RSSReaderView(post: readerPost, onBack: {
+                    withAnimation(.easeOut(duration: 0.18)) { self.readerPost = nil }
+                })
+                .transition(.move(edge: .trailing))
+                .zIndex(2)
+            }
+            #endif
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showViewer) {
+            ImageViewerOverlay(
+                images: viewerImages,
+                currentIndex: $viewerIndex,
+                namespace: imageNamespace,
+                onDismiss: { showViewer = false }
+            )
+        }
+        .sheet(item: $readerPost) { post in
+            NavigationStack {
+                RSSReaderView(post: post)
+            }
+        }
+        #endif
         .task {
             await appState.loadSavedPosts()
         }

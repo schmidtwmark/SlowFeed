@@ -15,8 +15,24 @@ struct SearchView: View {
     @State private var isLoading: Bool = false
     @State private var error: String?
     @State private var searchTask: Task<Void, Never>?
+    @Namespace private var imageNamespace
+    @State private var viewerImages: [PostMedia] = []
+    @State private var viewerIndex: Int = 0
+    @State private var showViewer = false
+    @State private var readerPost: DigestPost?
+
+    private func openImageViewer(images: [PostMedia], index: Int) {
+        viewerImages = images
+        viewerIndex = index
+        #if os(iOS)
+        showViewer = true
+        #else
+        withAnimation(.easeOut(duration: 0.22)) { showViewer = true }
+        #endif
+    }
 
     var body: some View {
+        ZStack {
         List {
             Section {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -80,6 +96,10 @@ struct SearchView: View {
                                     post: post,
                                     source: result.source,
                                     digestId: result.digestId,
+                                    imageNamespace: imageNamespace,
+                                    onSelectImage: openImageViewer,
+                                    quotedPost: post.quotedPost,
+                                    onOpenReader: result.source == .rss ? { readerPost = $0 } : nil,
                                     onCardTap: { openResult(result) }
                                 )
                             } else {
@@ -122,6 +142,44 @@ struct SearchView: View {
         .navigationTitle("Search")
         #if !os(macOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
+
+            #if os(macOS)
+            if showViewer {
+                ImageViewerOverlay(
+                    images: viewerImages,
+                    currentIndex: $viewerIndex,
+                    namespace: imageNamespace,
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.18)) { showViewer = false }
+                    }
+                )
+            }
+
+            // macOS: full-pane overlay (never push WKWebView onto NavigationStack).
+            if let readerPost {
+                RSSReaderView(post: readerPost, onBack: {
+                    withAnimation(.easeOut(duration: 0.18)) { self.readerPost = nil }
+                })
+                .transition(.move(edge: .trailing))
+                .zIndex(2)
+            }
+            #endif
+        }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showViewer) {
+            ImageViewerOverlay(
+                images: viewerImages,
+                currentIndex: $viewerIndex,
+                namespace: imageNamespace,
+                onDismiss: { showViewer = false }
+            )
+        }
+        .sheet(item: $readerPost) { post in
+            NavigationStack {
+                RSSReaderView(post: post)
+            }
+        }
         #endif
     }
 
@@ -176,6 +234,8 @@ struct SearchView: View {
                 }
             } catch {
                 await MainActor.run {
+                    guard trimmed == debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+                          source == sourceFilter else { return }
                     self.error = error.localizedDescription
                     self.results = []
                     self.isLoading = false

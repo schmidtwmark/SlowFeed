@@ -135,7 +135,8 @@ final class AppState {
     // Digest cache
     private var digestCache: [String: Digest] = [:]
     private var preloadTask: Task<Void, Never>?
-    private var scrollPositionTask: Task<Void, Never>?
+    @ObservationIgnored private var activeDigestLoadId: String?
+    @ObservationIgnored private var scrollPositionTasks: [String: Task<Void, Never>] = [:]
 
     // Saved posts
     var savedPostIds: Set<String> = []
@@ -194,12 +195,23 @@ final class AppState {
                 try apiClient.configure(serverURL: serverURL)
 
                 if sessionId != nil {
-                    let isValid = try await authService.checkAuthStatus()
-                    if isValid {
+                    do {
+                        let isValid = try await authService.checkAuthStatus()
+                        if isValid {
+                            await MainActor.run {
+                                currentScreen = .main
+                            }
+                            await loadInitialData()
+                            return
+                        }
+                    } catch {
+                        // Offline or transient network error with an existing
+                        // session: stay on .main instead of dropping back to
+                        // the server-setup screen.
                         await MainActor.run {
+                            self.error = error.localizedDescription
                             currentScreen = .main
                         }
-                        await loadInitialData()
                         return
                     }
                 }
@@ -210,7 +222,10 @@ final class AppState {
                 }
             } catch {
                 await MainActor.run {
-                    currentScreen = .serverSetup
+                    // Only drop to serverSetup when the URL itself is invalid
+                    // or no session has ever been established.
+                    currentScreen = sessionId != nil ? .main : .serverSetup
+                    self.error = error.localizedDescription
                 }
             }
         }
@@ -318,11 +333,14 @@ final class AppState {
     }
 
     func loadDigest(id: String) async {
+        activeDigestLoadId = id
+
         // Opening a digest no longer marks it read — that now happens
         // when the user scrolls to the end (see recordReadProgress).
         // Return cached if available.
         if let cached = digestCache[id] {
             await MainActor.run {
+                guard activeDigestLoadId == id else { return }
                 currentDigest = cached
                 digestLoading = false
                 digestError = nil
@@ -342,6 +360,9 @@ final class AppState {
             digestCache[id] = digest
 
             await MainActor.run {
+                // Drop stale responses if the user switched digests while this
+                // request was in flight.
+                guard activeDigestLoadId == id else { return }
                 currentDigest = digest
                 digestLoading = false
             }
@@ -351,6 +372,7 @@ final class AppState {
         } catch {
             logger.error("Failed to load digest \(id): \(error.localizedDescription)")
             await MainActor.run {
+                guard activeDigestLoadId == id else { return }
                 self.digestError = "\(error)"
                 digestLoading = false
             }
@@ -408,7 +430,7 @@ final class AppState {
     /// Furthest read fraction persisted to the server per digest, so the
     /// debounced PUT only fires on meaningful forward movement.
     @ObservationIgnored private var lastSavedReadProgress: [String: Double] = [:]
-    @ObservationIgnored private var readProgressTask: Task<Void, Never>?
+    @ObservationIgnored private var readProgressTasks: [String: Task<Void, Never>] = [:]
     /// Furthest read fraction observed *this session*, kept off the observed
     /// `digests` array so the cheap per-frame threshold check during scroll
     /// doesn't trigger any view updates.
@@ -427,12 +449,13 @@ final class AppState {
     @MainActor
     func recordReadProgress(digestId: String, progress: Double) {
         let clamped = min(max(progress, 0), 1)
+        let persisted = digests.first(where: { $0.id == digestId })?.readProgress ?? 0
 
-        let prevLive = liveReadProgress[digestId] ?? 0
+        let prevLive = max(liveReadProgress[digestId] ?? persisted, persisted)
         let merged = max(prevLive, clamped)
         guard merged > prevLive else {
             // No forward movement (scrolling up / holding) — nothing to do.
-            maybePersistReadProgress(digestId: digestId, clamped: clamped)
+            maybePersistReadProgress(digestId: digestId, clamped: merged, persisted: persisted)
             return
         }
         liveReadProgress[digestId] = merged
@@ -450,31 +473,33 @@ final class AppState {
             }
         }
 
-        maybePersistReadProgress(digestId: digestId, clamped: clamped)
+        maybePersistReadProgress(digestId: digestId, clamped: merged, persisted: persisted)
     }
 
-    /// Debounced server save of the furthest read fraction; coarse so it
-    /// fires a handful of times per digest, not per frame.
-    private func maybePersistReadProgress(digestId: String, clamped: Double) {
-        let prior = lastSavedReadProgress[digestId] ?? 0
-        guard clamped >= 1.0 || clamped > prior + 0.02 else { return }
+    /// Debounced server save of the furthest read fraction; keyed per digest so
+    /// switching digests quickly doesn't cancel an in-flight save for the old one,
+    /// and only marks saved once the PUT succeeds.
+    private func maybePersistReadProgress(digestId: String, clamped: Double, persisted: Double) {
+        let prior = max(lastSavedReadProgress[digestId] ?? persisted, persisted)
+        guard (clamped >= 0.999 && prior < 0.999) || clamped > prior + 0.02 else { return }
         let toSave = max(prior, clamped)
-        lastSavedReadProgress[digestId] = toSave
 
-        readProgressTask?.cancel()
-        readProgressTask = Task {
+        readProgressTasks[digestId]?.cancel()
+        readProgressTasks[digestId] = Task {
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
-            try? await apiClient.updateReadProgress(digestId: digestId, progress: toSave)
+            if (try? await apiClient.updateReadProgress(digestId: digestId, progress: toSave)) != nil {
+                lastSavedReadProgress[digestId] = max(lastSavedReadProgress[digestId] ?? 0, toSave)
+            }
         }
     }
 
     // MARK: - Scroll Position
 
-    /// Debounced save of scroll position to server
+    /// Debounced save of scroll position to server (keyed per digest)
     func saveScrollPosition(digestId: String, postId: String) {
-        scrollPositionTask?.cancel()
-        scrollPositionTask = Task {
+        scrollPositionTasks[digestId]?.cancel()
+        scrollPositionTasks[digestId] = Task {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
             try? await apiClient.updateScrollPosition(digestId: digestId, postId: postId)

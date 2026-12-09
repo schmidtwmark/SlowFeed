@@ -89,23 +89,33 @@ struct PostView: View {
         appState.focusedPostId == post.postId && appState.keyboardFocusPane == .posts
     }
 
+    private var isErrorPost: Bool {
+        post.metadata?.isError == true
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             PostHeaderView(post: post, source: source, onOpenURL: { url in
                 openPostURL(url, forceExternal: false)
             })
 
-            // Title — Reddit, YouTube, and RSS all have real editorial titles.
+            // Title — Reddit, YouTube, RSS, and error digests all show titles.
             // Bluesky / Discord / Mastodon titles are server-synthesized and
-            // just restate the author or content, so they stay hidden.
-            // RSS titles are always editorial; the duplicate check only
-            // applies to Reddit/YouTube where it can fire on quoted bodies.
+            // just restate the author or content, so they stay hidden unless
+            // this is a synthetic poll-error post.
             if !displayTitle.isEmpty,
-               source == .rss
+               isErrorPost
+                || source == .rss
                 || ((source == .reddit || source == .youtube) && !titleIsDuplicate) {
-                Text(displayTitle)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                HStack(spacing: 6) {
+                    if isErrorPost {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    Text(displayTitle)
+                        .font(.headline)
+                        .foregroundStyle(isErrorPost ? .red : .primary)
+                }
             }
 
             // Reddit link flair ("Discussion", "OC", …), colored like the
@@ -182,9 +192,13 @@ struct PostView: View {
         // iPhone, producing horizontal scroll.
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
-        .background(isFocused ? Color.accentColor.opacity(0.08) : Color.clear)
+        .background(isErrorPost ? Color.red.opacity(0.08) : (isFocused ? Color.accentColor.opacity(0.08) : Color.clear))
         .overlay(alignment: .leading) {
-            if isFocused {
+            if isErrorPost {
+                Rectangle()
+                    .fill(Color.red)
+                    .frame(width: 3)
+            } else if isFocused {
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(width: 3)
@@ -231,7 +245,9 @@ struct PostView: View {
     /// is effectively a no-op there.
     private func openPostURL(_ url: URL, forceExternal: Bool) {
         #if os(iOS)
-        if !forceExternal && appState.browserPreference == .inApp {
+        // SFSafariViewController throws an ObjC exception on non-http(s) URLs.
+        let isHTTP = url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https"
+        if !forceExternal && appState.browserPreference == .inApp && isHTTP {
             safariTarget = SafariSheetTarget(url: url)
         } else {
             openURL(url)

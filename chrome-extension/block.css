@@ -76,15 +76,17 @@ html.slowfeed-blocked body {
 /* YouTube: drop Shorts shelves everywhere so short-form doesn't leak into
    Subscriptions / search. Desktop uses ytd-* Polymer elements; mobile
    (m.youtube.com) uses ytm-* elements with a different structure, so both
-   sets are listed. */
-ytd-reel-shelf-renderer,
-ytd-rich-shelf-renderer[is-shorts],
-ytd-rich-section-renderer:has(ytd-reel-shelf-renderer),
-ytm-reel-shelf-renderer,
-ytm-rich-shelf-renderer,
-ytm-rich-section-renderer:has(ytm-reel-shelf-renderer),
-ytm-pivot-bar-item-renderer:has(a[href^="/shorts"]),
-ytm-shorts-lockup-view-model {
+   sets are listed. Gated on `html.slowfeed-enabled` so toggling the extension
+   off restores everything without a reload. */
+html.slowfeed-enabled ytd-reel-shelf-renderer,
+html.slowfeed-enabled ytd-rich-shelf-renderer[is-shorts],
+html.slowfeed-enabled ytd-rich-section-renderer:has(ytd-reel-shelf-renderer),
+html.slowfeed-enabled ytm-reel-shelf-renderer,
+html.slowfeed-enabled ytm-rich-shelf-renderer[is-shorts],
+html.slowfeed-enabled ytm-rich-shelf-renderer:has(a[href^="/shorts/"]),
+html.slowfeed-enabled ytm-rich-section-renderer:has(ytm-reel-shelf-renderer),
+html.slowfeed-enabled ytm-pivot-bar-item-renderer:has(a[href^="/shorts"]),
+html.slowfeed-enabled ytm-shorts-lockup-view-model {
   display: none !important;
 }
 

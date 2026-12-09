@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { loadConfig, getConfig, setConfigValues, Config } from '../config.js';
 import { query } from '../db.js';
 import { triggerMainPoll, triggerSourcePoll, triggerTestPoll, triggerSchedulePoll, restartScheduler, getPollStatus, getScheduleStatus } from '../scheduler.js';
-import { getAllSchedules, createSchedule, updateSchedule, deleteSchedule, validateScheduleInput, getNextRunTime } from '../schedules.js';
+import { getAllSchedules, getScheduleById, createSchedule, updateSchedule, deleteSchedule, validateScheduleInput, getNextRunTime } from '../schedules.js';
 import { testBlueskyConnection, pollBluesky } from '../sources/bluesky.js';
 import { testDiscordConnection, fetchGuilds, fetchChannels, pollDiscord } from '../sources/discord.js';
 import { pollReddit } from '../sources/reddit.js';
@@ -170,6 +170,7 @@ export function createApiRouter(): Router {
 
       res.cookie('slowfeed_session', sessionId, {
         httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
         maxAge: SESSION_DURATION_MS,
         path: '/',
@@ -215,6 +216,7 @@ export function createApiRouter(): Router {
 
       res.cookie('slowfeed_session', sessionId, {
         httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
         maxAge: SESSION_DURATION_MS,
         path: '/',
@@ -352,7 +354,7 @@ export function createApiRouter(): Router {
         res.json({ results: [] });
         return;
       }
-      const pattern = '%' + q.replace(/[%_]/g, m => '\\' + m) + '%';
+      const pattern = '%' + q.replace(/[\\%_]/g, m => '\\' + m) + '%';
       const params: unknown[] = [pattern];
       let sourceClause = '';
       if (source && ['reddit', 'bluesky', 'youtube', 'discord', 'mastodon', 'rss'].includes(source)) {
@@ -360,7 +362,7 @@ export function createApiRouter(): Router {
         sourceClause = ' AND d.source = $2';
       }
       // jsonb_array_elements unrolls posts_json into one row per post;
-      // ILIKE on title + content + author finds substring matches.
+      // match title, content, author, OCR text, quoted post, replies, and Discord embeds.
       const sql = `
         SELECT
           d.id AS digest_id,
@@ -380,6 +382,25 @@ export function createApiRouter(): Router {
           OR COALESCE(p->>'content','') ILIKE $1 ESCAPE '\\'
           OR COALESCE(p->>'author','') ILIKE $1 ESCAPE '\\'
           OR COALESCE(p->'metadata'->>'ocrText','') ILIKE $1 ESCAPE '\\'
+          OR COALESCE(p->'quotedPost'->>'title','') ILIKE $1 ESCAPE '\\'
+          OR COALESCE(p->'quotedPost'->>'content','') ILIKE $1 ESCAPE '\\'
+          OR COALESCE(p->'quotedPost'->>'author','') ILIKE $1 ESCAPE '\\'
+          OR COALESCE(p->'quotedPost'->'metadata'->>'ocrText','') ILIKE $1 ESCAPE '\\'
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(COALESCE(p->'embeds', '[]'::jsonb)) e
+            WHERE COALESCE(e->>'title','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(e->>'description','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(e->>'text','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(e->>'author','') ILIKE $1 ESCAPE '\\'
+          )
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(COALESCE(p->'replies', '[]'::jsonb)) r
+            WHERE COALESCE(r->>'title','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(r->>'content','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(r->>'author','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(r->'metadata'->>'ocrText','') ILIKE $1 ESCAPE '\\'
+               OR COALESCE(r::text,'') ILIKE $1 ESCAPE '\\'
+          )
         )${sourceClause}
         ORDER BY d.published_at DESC
         LIMIT 100
@@ -678,10 +699,10 @@ export function createApiRouter(): Router {
   // Trigger manual poll
   router.post('/api/poll', async (req, res) => {
     try {
-      const { source } = req.body;
+      const source = (req.body?.source || req.query?.source) as string | undefined;
 
       if (source && ['reddit', 'bluesky', 'youtube', 'discord', 'mastodon', 'rss'].includes(source)) {
-        await triggerSourcePoll(source);
+        await triggerSourcePoll(source as SourceType);
       } else {
         await triggerMainPoll();
       }
@@ -712,7 +733,7 @@ export function createApiRouter(): Router {
       const message = err instanceof Error ? err.message : String(err);
       const stack = err instanceof Error ? err.stack : undefined;
       logger.error(`Test poll failed: ${message}`, { stack });
-      res.status(500).json({ error: message, stack });
+      res.status(500).json({ error: message });
     }
   });
 
@@ -926,11 +947,13 @@ export function createApiRouter(): Router {
 
       const items = (parsed.items ?? []).slice(0, 10).map((item) => {
         const snippet = (item.contentSnippet || item.content || '').trim();
+        const rawDate = item.isoDate || item.pubDate;
+        const parsedDate = rawDate ? new Date(rawDate) : null;
         return {
           title: (item.title || '').trim() || '(untitled)',
           snippet: snippet.length > 280 ? snippet.slice(0, 277) + '…' : snippet,
           url: item.link || null,
-          publishedAt: item.isoDate || item.pubDate || null,
+          publishedAt: parsedDate && !isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : null,
         };
       });
 
@@ -1164,6 +1187,12 @@ export function createApiRouter(): Router {
         return;
       }
 
+      const existing = await getScheduleById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Schedule not found' });
+        return;
+      }
+
       const input: Partial<ScheduleInput> = {};
 
       if (req.body.name !== undefined) input.name = req.body.name;
@@ -1172,6 +1201,20 @@ export function createApiRouter(): Router {
       if (req.body.timezone !== undefined) input.timezone = req.body.timezone;
       if (req.body.sources !== undefined) input.sources = req.body.sources;
       if (req.body.enabled !== undefined) input.enabled = req.body.enabled;
+
+      const merged: ScheduleInput = {
+        name: input.name ?? existing.name,
+        days_of_week: input.days_of_week ?? existing.days_of_week,
+        time_of_day: input.time_of_day ?? existing.time_of_day,
+        timezone: input.timezone ?? existing.timezone,
+        sources: input.sources ?? existing.sources,
+        enabled: input.enabled ?? existing.enabled,
+      };
+      const errors = validateScheduleInput(merged);
+      if (errors.length > 0) {
+        res.status(400).json({ error: errors.join(', ') });
+        return;
+      }
 
       const schedule = await updateSchedule(id, input);
 
@@ -1273,6 +1316,27 @@ export function createApiRouter(): Router {
     } catch (err) {
       logger.error('Error saving post:', err);
       res.status(500).json({ error: 'Failed to save post' });
+    }
+  });
+
+  // Support both query param (`DELETE /api/saved-posts?postId=...`) for URL
+  // GUIDs (RSS posts whose postId contains slashes) and legacy `:postId`.
+  router.delete('/api/saved-posts', async (req, res) => {
+    try {
+      const postId = typeof req.query.postId === 'string' ? req.query.postId : '';
+      if (!postId) {
+        res.status(400).json({ error: 'postId query parameter is required' });
+        return;
+      }
+      const deleted = await unsavePost(postId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Saved post not found' });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err) {
+      logger.error('Error unsaving post:', err);
+      res.status(500).json({ error: 'Failed to unsave post' });
     }
   });
 

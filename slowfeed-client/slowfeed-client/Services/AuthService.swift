@@ -210,6 +210,10 @@ final class AuthService: NSObject {
 
     private func performAuthorization(with request: ASAuthorizationRequest) async throws -> ASAuthorizationCredential {
         try await withCheckedThrowingContinuation { continuation in
+            if let existing = self.authContinuation {
+                self.authContinuation = nil
+                existing.resume(throwing: CancellationError())
+            }
             self.authContinuation = continuation
 
             let controller = ASAuthorizationController(authorizationRequests: [request])
@@ -308,6 +312,9 @@ final class AuthService: NSObject {
         var request = URLRequest(url: baseURL.appendingPathComponent("/api/auth/register/finish"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let sessionId = apiClient.sessionId {
+            request.setValue(sessionId, forHTTPHeaderField: "X-Session-Id")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: response)
 
         let (data, httpResponse) = try await URLSession.shared.data(for: request)

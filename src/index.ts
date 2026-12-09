@@ -65,7 +65,9 @@ async function main() {
   });
 
   // Start scheduler
-  startScheduler();
+  await startScheduler({ runInitialPoll: true }).catch((err) => {
+    logger.error('Failed to start scheduler:', err);
+  });
   logger.info('Scheduler started');
 
   // Start server

@@ -1,5 +1,40 @@
 import crypto from 'crypto';
 import { query } from './db.js';
+import { encrypt, decrypt } from './oauth.js';
+import { logger } from './logger.js';
+
+const ENCRYPTED_PREFIX = 'enc:v1:';
+const SECRET_CONFIG_KEYS = new Set<keyof Config>([
+  'bluesky_app_password',
+  'youtube_cookies',
+  'reddit_cookies',
+  'discord_token',
+  'mastodon_access_token',
+]);
+
+function encodeSecretValue(key: keyof Config, value: unknown): unknown {
+  if (!SECRET_CONFIG_KEYS.has(key) || typeof value !== 'string' || !value || !process.env.ENCRYPTION_KEY) {
+    return value;
+  }
+  if (value.startsWith(ENCRYPTED_PREFIX)) return value;
+  return ENCRYPTED_PREFIX + encrypt(value);
+}
+
+function decodeSecretValue(key: keyof Config, value: unknown): { value: unknown; needsMigration: boolean } {
+  if (!SECRET_CONFIG_KEYS.has(key) || typeof value !== 'string' || !value) {
+    return { value, needsMigration: false };
+  }
+  if (value.startsWith(ENCRYPTED_PREFIX)) {
+    try {
+      return { value: decrypt(value.slice(ENCRYPTED_PREFIX.length)), needsMigration: false };
+    } catch (err) {
+      logger.error(`Failed to decrypt config key ${key}:`, err);
+      return { value: '', needsMigration: false };
+    }
+  }
+  // Legacy plaintext credential stored before encryption was wired up.
+  return { value, needsMigration: Boolean(process.env.ENCRYPTION_KEY) };
+}
 
 export interface Config {
   /** @deprecated Use poll_schedules table instead */
@@ -82,12 +117,31 @@ export async function loadConfig(forceReload = false): Promise<Config> {
 
   const config: Config = { ...DEFAULT_CONFIG };
   const existingKeys = new Set<string>();
+  const toEncrypt: Array<[keyof Config, string]> = [];
 
   for (const row of rows) {
     existingKeys.add(row.key);
     if (row.key in config) {
+      const k = row.key as keyof Config;
+      const decoded = decodeSecretValue(k, row.value);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (config as any)[row.key] = row.value;
+      (config as any)[k] = decoded.value;
+      if (decoded.needsMigration && typeof decoded.value === 'string') {
+        toEncrypt.push([k, decoded.value]);
+      }
+    }
+  }
+
+  // Transparently encrypt any legacy plaintext credentials at rest.
+  for (const [k, plaintext] of toEncrypt) {
+    try {
+      const encoded = encodeSecretValue(k, plaintext);
+      await query(
+        `UPDATE config SET value = $2, updated_at = NOW() WHERE key = $1`,
+        [k, JSON.stringify(encoded)]
+      );
+    } catch (err) {
+      logger.warn(`Failed to migrate config key ${k} to encrypted storage:`, err);
     }
   }
 
@@ -124,11 +178,12 @@ export async function setConfigValue<K extends keyof Config>(
   key: K,
   value: Config[K]
 ): Promise<void> {
+  const stored = encodeSecretValue(key, value);
   await query(
     `INSERT INTO config (key, value, updated_at)
      VALUES ($1, $2, NOW())
      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
-    [key, JSON.stringify(value)]
+    [key, JSON.stringify(stored)]
   );
 
   // Invalidate cache
@@ -156,5 +211,5 @@ export async function getConfigValue<K extends keyof Config>(
     return DEFAULT_CONFIG[key];
   }
 
-  return rows[0].value;
+  return decodeSecretValue(key, rows[0].value).value as Config[K];
 }

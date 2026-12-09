@@ -269,6 +269,12 @@ export function validateScheduleInput(input: ScheduleInput): string[] {
 
   if (!input.timezone || input.timezone.trim().length === 0) {
     errors.push('Timezone is required');
+  } else {
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: input.timezone.trim() });
+    } catch {
+      errors.push(`Invalid IANA timezone: ${input.timezone}`);
+    }
   }
 
   if (!input.sources || input.sources.length === 0) {

@@ -66,7 +66,7 @@ struct RSSReaderView: View {
     @ViewBuilder
     private var readerContent: some View {
         if let html {
-            HTMLWebView(html: wrappedHTML(html), onOpenLink: openExternally)
+            HTMLWebView(html: wrappedHTML(html), baseURL: originalURL, onOpenLink: openExternally)
                 // Explicit fill frame so SwiftUI doesn't keep re-proposing
                 // sizes as WKWebView's content height changes during load.
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -259,6 +259,7 @@ final class WebViewContainerView: NSView {
 /// execute code.
 struct HTMLWebView: NSViewRepresentable {
     let html: String
+    var baseURL: URL? = nil
     let onOpenLink: ((URL) -> Void)?
 
     func makeCoordinator() -> HTMLWebViewCoordinator {
@@ -273,7 +274,7 @@ struct HTMLWebView: NSViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: cfg)
         view.setValue(false, forKey: "drawsBackground")
         view.navigationDelegate = context.coordinator
-        view.loadHTMLString(html, baseURL: nil)
+        view.loadHTMLString(html, baseURL: baseURL)
         context.coordinator.loadedHTML = html
         return WebViewContainerView(webView: view)
     }
@@ -281,7 +282,7 @@ struct HTMLWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WebViewContainerView, context: Context) {
         guard context.coordinator.loadedHTML != html else { return }
         context.coordinator.loadedHTML = html
-        nsView.webView.loadHTMLString(html, baseURL: nil)
+        nsView.webView.loadHTMLString(html, baseURL: baseURL)
     }
 
     /// Explicitly accept whatever size SwiftUI proposes, with no
@@ -300,6 +301,7 @@ struct HTMLWebView: NSViewRepresentable {
 /// JavaScript is disabled.
 struct HTMLWebView: UIViewRepresentable {
     let html: String
+    var baseURL: URL? = nil
     let onOpenLink: ((URL) -> Void)?
 
     func makeCoordinator() -> HTMLWebViewCoordinator {
@@ -316,7 +318,7 @@ struct HTMLWebView: UIViewRepresentable {
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
         view.navigationDelegate = context.coordinator
-        view.loadHTMLString(html, baseURL: nil)
+        view.loadHTMLString(html, baseURL: baseURL)
         context.coordinator.loadedHTML = html
         return view
     }
@@ -324,7 +326,7 @@ struct HTMLWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         guard context.coordinator.loadedHTML != html else { return }
         context.coordinator.loadedHTML = html
-        uiView.loadHTMLString(html, baseURL: nil)
+        uiView.loadHTMLString(html, baseURL: baseURL)
     }
 }
 #endif

@@ -138,8 +138,9 @@
     if (!isYouTube) return;
     // The MutationObserver calls this directly, so it needs its own enabled
     // check — without it, switching the extension off left Shorts shelves
-    // hidden for the rest of the session.
-    if (!enabled) {
+    // hidden for the rest of the session. Also skip in single-short mode so we
+    // never hide the active Shorts player container.
+    if (!enabled || decision().singleShort) {
       unhide("shorts");
       return;
     }
@@ -150,7 +151,10 @@
       var el = links[i];
       for (var depth = 0; depth < 10 && el && el !== document.body; depth++) {
         var tag = (el.tagName || "").toLowerCase();
-        if (/(shelf|reel|rich-section|item-section|rich-grid-row)/.test(tag)) {
+        // Deliberately do NOT match `item-section`: on YouTube Search,
+        // individual Shorts live directly inside the main item-section along
+        // with regular video results, so hiding item-section blanks search.
+        if (/(reel-shelf|rich-shelf|shorts-lockup|reel-item|rich-section|rich-grid-row|video-renderer|video-with-context-renderer)/.test(tag)) {
           hideEl(el, "shorts");
           break;
         }
@@ -201,6 +205,7 @@
   }
 
   function apply() {
+    document.documentElement.classList.toggle("slowfeed-enabled", enabled);
     if (!enabled) {
       hideOverlay();
       document.documentElement.classList.remove("slowfeed-hide-recs");

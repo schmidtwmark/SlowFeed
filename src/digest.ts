@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { query } from './db.js';
+import { getPool, query } from './db.js';
 import { logger } from './logger.js';
 import { generateId, isDuplicate } from './dedup.js';
 import { findLinkThumbnails } from './link-preview.js';
@@ -14,8 +14,24 @@ function generateDigestId(source: SourceType, timestamp: number): string {
   return `${source}_${timestamp}`;
 }
 
+/** Collect every post node in a thread tree (root + nested replies, not quotes). */
+function collectThreadNodes(post: DigestPost): DigestPost[] {
+  const out: DigestPost[] = [];
+  const visited = new Set<DigestPost>();
+  const walk = (p: DigestPost) => {
+    if (visited.has(p)) return;
+    visited.add(p);
+    out.push(p);
+    for (const r of p.replies ?? []) walk(r);
+  };
+  walk(post);
+  return out;
+}
+
 /**
- * Filter posts to only include new ones (not already seen)
+ * Filter posts to only include new ones (not already seen).
+ * For threaded posts (Bluesky/Mastodon), keep the thread whenever ANY reply
+ * in the tree is unseen so new replies in an already-seen thread aren't dropped.
  */
 export async function filterNewPosts(
   posts: DigestPost[],
@@ -23,8 +39,15 @@ export async function filterNewPosts(
 ): Promise<DigestPost[]> {
   const newPosts: DigestPost[] = [];
   for (const post of posts) {
-    const alreadySeen = await isDuplicate(source, post.postId);
-    if (!alreadySeen) {
+    const nodes = collectThreadNodes(post);
+    let hasUnseen = false;
+    for (const node of nodes) {
+      if (!(await isDuplicate(source, node.postId))) {
+        hasUnseen = true;
+        break;
+      }
+    }
+    if (hasUnseen) {
       newPosts.push(post);
     }
   }
@@ -128,12 +151,16 @@ async function enrichWithImageOCR(posts: DigestPost[]): Promise<void> {
   if (!config.ocr_enabled) return;
 
   // Video poster frames count: the user's motivating case was a video whose
-  // thumbnail carried the joke's setup text.
+  // thumbnail carried the joke's setup text. For images, OCR only one URL
+  // (preferring the smaller thumbnail when present) rather than both url + thumb.
   const urls: string[] = [];
   walkPosts(posts, p => {
     for (const m of p.media ?? []) {
-      if (m.type === 'image') urls.push(m.url);
-      if (m.thumbnailUrl) urls.push(m.thumbnailUrl);
+      if (m.type === 'image') {
+        urls.push(m.thumbnailUrl || m.url);
+      } else if (m.thumbnailUrl) {
+        urls.push(m.thumbnailUrl);
+      }
     }
   });
   if (urls.length === 0) return;
@@ -196,6 +223,16 @@ export function capThreadDepth(posts: DigestPost[], maxDepth = 50): void {
   for (const p of posts) walk(p, 0);
 }
 
+/** Strip characters PostgreSQL JSONB rejects (NUL and lone UTF-16 surrogates)
+ *  from string values BEFORE JSON.stringify, so literal text like `\u0000` or
+ *  `\ud83d` stays valid escaped JSON instead of leaving dangling backslashes. */
+function sanitizeJsonStringValue(s: string): string {
+  return s
+    .replace(/\u0000/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
+    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+}
+
 export async function createDigest(
   source: SourceType,
   posts: DigestPost[],
@@ -227,17 +264,6 @@ export async function createDigest(
   const title = `${displayNames[source] || source} Digest: ${posts.length} item${posts.length === 1 ? '' : 's'}`;
   const postIds = posts.map(p => p.postId);
 
-  // Mark all posts as seen and link to digest
-  for (const post of posts) {
-    const seenId = generateId(source, post.postId);
-    await query(
-      `INSERT INTO seen_posts (id, source, post_id, title, digest_id, added_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())
-       ON CONFLICT (id) DO UPDATE SET digest_id = $5`,
-      [seenId, source, post.postId, post.title, digestId]
-    );
-  }
-
   // Store structured post data (strip rawJson to save space)
   const postsJson: DigestPost[] = posts.map(p => {
     const { rawJson, ...rest } = p;
@@ -245,33 +271,16 @@ export async function createDigest(
   });
 
   const content = '';
+  const postsJsonStr = JSON.stringify(postsJson, (_key, value) =>
+    typeof value === 'string' ? sanitizeJsonStringValue(value) : value
+  );
 
-  // Serialize posts to JSON, stripping characters that PostgreSQL JSONB rejects:
-  // - Null bytes (\u0000)
-  // - *Lone* (unpaired) UTF-16 surrogates. We must preserve *paired*
-  //   surrogates because that's how JavaScript represents every supplementary
-  //   character, including emoji. The previous [\uD800-\uDFFF] blanket
-  //   regex stripped both halves of every emoji and turned solo-emoji
-  //   Bluesky posts into empty strings (MAR-60).
-  const postsJsonStr = JSON.stringify(postsJson)
-    .replace(/\u0000/g, '')
-    .replace(/\\u0000/g, '')
-    // Lone surrogates as raw UTF-16 code units in the stringified output.
-    // High (U+D800-U+DBFF) not followed by a low surrogate, and low
-    // (U+DC00-U+DFFF) not preceded by a high. Paired surrogates (emoji
-    // and other supplementary chars) survive both regexes.
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
-    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
-    // Lone surrogates as JSON \uD8XX *text escapes* — JSON.stringify
-    // emits these for any unpaired surrogate it sees in the input. PG
-    // JSONB rejects them as invalid UTF-8 ('invalid input syntax for
-    // type json'). Match both high (D8-DB) and low (DC-DF) ranges.
-    // Paired surrogates aren't escaped by JSON.stringify — they're
-    // emitted as literal characters — so this regex doesn't touch them.
-    .replace(/\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g, '');
-
+  // Insert digest_items and seen_posts atomically in one transaction so a
+  // failed digest insert never permanently burns posts in seen_posts.
+  const client = await getPool().connect();
   try {
-    await query(
+    await client.query('BEGIN');
+    await client.query(
       `INSERT INTO digest_items (id, source, schedule_id, poll_run_id, title, content, post_count, post_ids, posts_json, published_at, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, NOW(), NOW())
        ON CONFLICT (id) DO UPDATE SET
@@ -282,11 +291,29 @@ export async function createDigest(
          poll_run_id = $4`,
       [
         digestId, source, scheduleId ?? null, pollRunId ?? null,
-        title, content.replace(/\u0000/g, '').replace(/\\u0000/g, ''), posts.length, postIds,
+        sanitizeJsonStringValue(title), content, posts.length, postIds,
         postsJsonStr,
       ]
     );
+
+    const seenSet = new Set<string>();
+    for (const post of posts) {
+      for (const node of collectThreadNodes(post)) {
+        const seenId = generateId(source, node.postId);
+        if (seenSet.has(seenId)) continue;
+        seenSet.add(seenId);
+        await client.query(
+          `INSERT INTO seen_posts (id, source, post_id, title, digest_id, added_at)
+           VALUES ($1, $2, $3, $4, $5, NOW())
+           ON CONFLICT (id) DO UPDATE SET digest_id = $5`,
+          [seenId, source, node.postId, sanitizeJsonStringValue(node.title || ''), digestId]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     const jsonSize = postsJsonStr.length;
     const preview = postsJsonStr.substring(0, 500);
     logger.error(`Failed to insert digest ${digestId} for ${source} (${posts.length} posts, JSON size: ${jsonSize} bytes)`);
@@ -297,6 +324,8 @@ export async function createDigest(
       if (err.stack) logger.error(err.stack);
     }
     throw err;
+  } finally {
+    client.release();
   }
 
   logger.info(`Created ${source} digest with ${posts.length} items: ${digestId}`);
@@ -319,9 +348,17 @@ export async function createDigest(
 }
 
 /**
- * Strip HTML tags and decode entities to get plain text
+ * Strip HTML tags and decode entities to get plain text.
+ * Only runs when text actually contains HTML markup (legacy pre-posts_json
+ * digests), so plain text like `Vec<String>`, Discord `<https://...>` URLs,
+ * or `<@123>` mentions isn't mangled on every read.
  */
+const LIKELY_HTML_RE = /<\/?(?:p|br|div|span|a|img|ul|ol|li|h[1-6]|blockquote|pre|code|strong|em|b|i|table|tr|td|th)\b[^>]*>/i;
+
 export function stripHtml(html: string): string {
+  if (!LIKELY_HTML_RE.test(html)) {
+    return html;
+  }
   return html
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n\n')
@@ -330,12 +367,12 @@ export function stripHtml(html: string): string {
     .replace(/<li[^>]*>/gi, '• ')
     .replace(/<\/h[1-6]>/gi, '\n\n')
     .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -458,7 +495,7 @@ export async function updateReadProgress(id: string, progress: number): Promise<
 
 export async function markDigestAsUnread(id: string): Promise<boolean> {
   const result = await query(
-    `UPDATE digest_items SET read_at = NULL WHERE id = $1`,
+    `UPDATE digest_items SET read_at = NULL, read_progress = 0, last_read_post_id = NULL WHERE id = $1`,
     [id]
   );
   return (result.rowCount ?? 0) > 0;

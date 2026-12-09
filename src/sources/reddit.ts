@@ -65,7 +65,7 @@ async function fetchPage(url: string): Promise<string> {
     headers['Cookie'] = cookies;
   }
 
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
 
   // An expired/invalid session doesn't 403 anymore — old.reddit.com 302s to
   // its login page (200, zero posts). fetch follows the redirect, so check
@@ -158,7 +158,7 @@ function extractPosts(html: string): RedditPost[] {
     const id = idMatch[1];
     const subreddit = subredditMatch ? subredditMatch[1] : 'unknown';
     const author = authorMatch ? authorMatch[1] : 'unknown';
-    const postUrl = urlMatch ? urlMatch[1] : '';
+    const postUrl = urlMatch ? decodeHtmlEntities(urlMatch[1]) : '';
     const permalink = permalinkMatch ? permalinkMatch[1] : `/r/${subreddit}/comments/${id}`;
     const score = scoreMatch ? parseInt(scoreMatch[1], 10) || 0 : 0;
     const timestamp = timestampMatch ? parseInt(timestampMatch[1], 10) : Date.now();
@@ -290,7 +290,7 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
       headers['Cookie'] = cookies;
     }
 
-    const response = await fetch(jsonUrl, { headers });
+    const response = await fetch(jsonUrl, { headers, signal: AbortSignal.timeout(15_000) });
     if (!response.ok) {
       logger.debug(`Reddit post JSON fetch failed: ${response.status} ${jsonUrl}`);
       return null;
@@ -470,14 +470,14 @@ function decodeHtmlEntities(text: string): string {
   return text
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, ' ')
     .replace(/&#x27;/g, "'")
     .replace(/&#x2F;/g, '/')
     .replace(/&mdash;/g, '—')
-    .replace(/&ndash;/g, '–');
+    .replace(/&ndash;/g, '–')
+    .replace(/&amp;/g, '&');
 }
 
 function stripHtmlToPlainText(html: string): string {
@@ -651,8 +651,11 @@ export async function pollReddit(): Promise<DigestPost[]> {
       // requests — without it, text posts arrive with title-only.
       const selftextHtmlRaw = postJson?.selftextHtml || post.selftextHtml;
       if (selftextHtmlRaw) {
-        const decoded = decodeHtmlEntities(selftextHtmlRaw);
-        const inlineImages = extractImagesFromSelftext(decoded);
+        // Both `postJson.selftextHtml` and `post.selftextHtml` were already
+        // unescaped once from Reddit's double-encoded HTML attributes; don't
+        // decode entities a second time BEFORE stripping HTML tags (otherwise
+        // `&lt;String&gt;` becomes `<String>` and gets stripped as a tag).
+        const inlineImages = extractImagesFromSelftext(selftextHtmlRaw);
         const existingUrls = new Set(media.map(m => m.url));
         for (const img of inlineImages) {
           if (!existingUrls.has(img.url)) {
@@ -665,7 +668,7 @@ export async function pollReddit(): Promise<DigestPost[]> {
         // long posts behind a "Show more" expander, so cutting the text
         // here just made the full content unreachable without opening
         // Reddit.
-        content = stripHtmlToPlainText(decoded);
+        content = decodeHtmlEntities(stripHtmlToPlainText(selftextHtmlRaw));
       }
 
       // Small delay to avoid rate limiting on JSON fetch

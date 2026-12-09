@@ -233,7 +233,9 @@ enum MediaOperations {
             guard let audioData = await download(from: base.appendingPathComponent(name)),
                   !audioData.isEmpty else { continue }
             let audioFile = writeTempFile(data: audioData, ext: "mp4")
+            defer { try? FileManager.default.removeItem(at: audioFile) }
             if let muxed = await muxVideoAudio(videoFile: videoFile, audioFile: audioFile) {
+                try? FileManager.default.removeItem(at: videoFile)
                 return muxed
             }
             break // audio existed but mux failed — fall back to silent video
@@ -463,6 +465,7 @@ struct MediaView: View {
 
     private var images: [PostMedia] { media.filter { $0.type == "image" } }
     private var videos: [PostMedia] { media.filter { $0.type == "video" } }
+    private var files: [PostMedia] { media.filter { $0.type == "file" } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -515,6 +518,32 @@ struct MediaView: View {
                         }
                     }
                     .contextMenu { mediaContextMenu(for: vid) }
+            }
+
+            ForEach(files, id: \.url) { file in
+                if let url = URL(string: file.url) {
+                    Button {
+                        openURL(url)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "doc.fill")
+                                .foregroundStyle(.secondary)
+                            Text(file.filename ?? url.lastPathComponent)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { mediaContextMenu(for: file) }
+                }
             }
         }
     }
@@ -689,16 +718,35 @@ struct NativePlayerView: NSViewRepresentable {
 struct InlineVideoPlayer: View {
     let media: PostMedia
 
+    @Environment(\.openURL) private var openURL
     /// Falls back to 16:9 until the asset's natural size loads.
     @State private var aspectRatio: CGFloat = 16.0 / 9.0
     @State private var showFullscreen = false
 
+    /// YouTube watch/shorts URLs are HTML pages, not direct streams that
+    /// AVPlayer can play — open them in YouTube/Safari instead of a black player.
+    private var externalVideoURL: URL? {
+        guard let url = URL(string: media.url),
+              let host = url.host?.lowercased(),
+              host == "youtu.be" || host == "youtube.com" || host.hasSuffix(".youtube.com") else {
+            return nil
+        }
+        return url
+    }
+
     var body: some View {
         thumbnailPlaceholder
             .contentShape(Rectangle())
-            .onTapGesture { showFullscreen = true }
+            .onTapGesture {
+                if let ext = externalVideoURL {
+                    openURL(ext)
+                } else {
+                    showFullscreen = true
+                }
+            }
             .task {
-                guard let url = MediaOperations.playableVideoURL(for: media.url),
+                guard externalVideoURL == nil,
+                      let url = MediaOperations.playableVideoURL(for: media.url),
                       let ratio = await Self.loadAspectRatio(for: url),
                       ratio > 0 else { return }
                 aspectRatio = ratio
@@ -1017,6 +1065,7 @@ struct ZoomableImage: UIViewRepresentable {
 struct PagedZoomableImage: View {
     let url: URL
     var namespace: Namespace.ID?
+    @Binding var activeZoomScale: CGFloat
     var onSingleTap: () -> Void
 
     @State private var image: UIImage?
@@ -1030,6 +1079,9 @@ struct PagedZoomableImage: View {
             } else {
                 ProgressView().tint(.white)
             }
+        }
+        .onChange(of: zoomScale) { _, newValue in
+            activeZoomScale = newValue
         }
         .task(id: url) {
             if let cached = LoadedUIImage.cachedImage(for: url) {
@@ -1091,6 +1143,7 @@ struct ImageViewerOverlay: View {
     /// vertical pan without fighting the page swipe.
     @State private var dismissDrag: CGSize = .zero
     @State private var backgroundOpacity: Double = 1.0
+    @State private var activeZoomScale: CGFloat = 1.0
     #endif
 
     private var imageURLs: [URL] { images.compactMap { URL(string: $0.url) } }
@@ -1230,6 +1283,7 @@ struct ImageViewerOverlay: View {
                         PagedZoomableImage(
                             url: url,
                             namespace: idx == safeIndex ? namespace : nil,
+                            activeZoomScale: idx == safeIndex ? $activeZoomScale : .constant(1.0),
                             onSingleTap: onDismiss
                         )
                         .tag(idx)
@@ -1253,7 +1307,10 @@ struct ImageViewerOverlay: View {
         .focusable()
         .focused($isFocused)
         .onAppear { isFocused = true }
-        .onChange(of: currentIndex) { _, _ in showAltText = false }
+        .onChange(of: currentIndex) { _, _ in
+            showAltText = false
+            activeZoomScale = 1.0
+        }
     }
 
     private var dismissScale: CGFloat {
@@ -1264,6 +1321,8 @@ struct ImageViewerOverlay: View {
     private func dismissDragGesture() -> some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
+                // Never swipe-to-dismiss while zoomed in — let the UIScrollView pan vertically.
+                guard activeZoomScale <= 1.01 else { return }
                 // Only respond to vertical-dominant pans so we don't
                 // hijack the TabView's horizontal page swipe.
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }

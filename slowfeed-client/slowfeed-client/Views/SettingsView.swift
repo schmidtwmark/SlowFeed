@@ -45,8 +45,7 @@ struct SettingsView: View {
             await appState.loadConfig()
         }
         #else
-        NavigationStack {
-            List {
+        List {
                 Section {
                     NavigationLink {
                         GeneralSettingsView()
@@ -133,7 +132,6 @@ struct SettingsView: View {
             .task {
                 await appState.loadConfig()
             }
-        }
         #endif
     }
 }
@@ -438,12 +436,6 @@ struct SourceSettingsView: View {
     private var redditSettings: some View {
         Section {
             Stepper("Top posts: \(topN)", value: $topN, in: 5...100, step: 5)
-
-            Toggle("Include comments", isOn: $includeComments)
-
-            if includeComments {
-                Stepper("Comment depth: \(commentDepth)", value: $commentDepth, in: 1...10)
-            }
         } header: {
             Text("Options")
         }
@@ -1148,8 +1140,17 @@ struct ScheduleEditorView: View {
         return f
     }()
 
+    private static let timeWithSecondsFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     private static func parseTime(_ string: String) -> Date {
-        timeFormatter.date(from: string) ?? defaultTime
+        timeWithSecondsFormatter.date(from: string)
+            ?? timeFormatter.date(from: string)
+            ?? defaultTime
     }
 
     var body: some View {

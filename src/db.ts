@@ -17,6 +17,11 @@ export function getPool(): pg.Pool {
       idleTimeoutMillis: 30000,   // Close idle connections after 30s
       connectionTimeoutMillis: 5000, // Fail fast if can't connect in 5s
     });
+    // Without an error listener, an idle Postgres connection closing throws an
+    // unhandled 'error' event and crashes Node.
+    pool.on('error', (err) => {
+      logger.error('Unexpected idle Postgres pool error:', err);
+    });
   }
   return pool;
 }

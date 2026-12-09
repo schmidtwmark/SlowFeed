@@ -6,28 +6,33 @@ import type { DigestPost, PostMedia, PostLink } from '../types/index.js';
 
 let agent: BskyAgent | null = null;
 let lastLoginTime: number = 0;
+let lastCredentialsKey: string = '';
 const SESSION_DURATION = 60 * 60 * 1000; // 1 hour
 
-async function getAgent(): Promise<BskyAgent | null> {
+async function getAgent(): Promise<BskyAgent> {
   const config = getConfig();
 
   if (!config.bluesky_handle || !config.bluesky_app_password) {
-    return null;
+    throw new Error('Bluesky handle or app password not configured. Update them in Settings → Bluesky.');
   }
 
-  // Reuse agent if session is still valid
-  if (agent && Date.now() - lastLoginTime < SESSION_DURATION) {
+  const credentialsKey = `${config.bluesky_handle}\0${config.bluesky_app_password}`;
+
+  // Reuse agent only if session is still valid AND credentials haven't changed
+  if (agent && lastCredentialsKey === credentialsKey && Date.now() - lastLoginTime < SESSION_DURATION) {
     return agent;
   }
 
   try {
-    agent = new BskyAgent({ service: 'https://bsky.social' });
+    const freshAgent = new BskyAgent({ service: 'https://bsky.social' });
 
-    await agent.login({
+    await freshAgent.login({
       identifier: config.bluesky_handle,
       password: config.bluesky_app_password,
     });
 
+    agent = freshAgent;
+    lastCredentialsKey = credentialsKey;
     lastLoginTime = Date.now();
     logger.info(`Bluesky logged in as ${config.bluesky_handle}`);
 
@@ -35,7 +40,8 @@ async function getAgent(): Promise<BskyAgent | null> {
   } catch (err) {
     logger.error('Bluesky login failed:', err);
     agent = null;
-    return null;
+    lastCredentialsKey = '';
+    throw new Error(`Bluesky login failed: ${describeError(err)}`);
   }
 }
 
@@ -325,11 +331,6 @@ export async function pollBluesky(): Promise<DigestPost[]> {
 
   const bskyAgent = await getAgent();
 
-  if (!bskyAgent) {
-    logger.warn('Bluesky not authenticated, skipping poll');
-    return [];
-  }
-
   logger.info('Polling Bluesky timeline...');
 
   try {
@@ -415,10 +416,6 @@ export async function pollBluesky(): Promise<DigestPost[]> {
 export async function testBlueskyConnection(): Promise<{ success: boolean; error?: string }> {
   try {
     const bskyAgent = await getAgent();
-
-    if (!bskyAgent) {
-      return { success: false, error: 'Invalid credentials' };
-    }
 
     const profile = await bskyAgent.getProfile({ actor: getConfig().bluesky_handle });
     if (!profile.success) {

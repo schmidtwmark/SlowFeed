@@ -117,6 +117,7 @@ final class APIClient {
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
+        var loggedResponse = false
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
 
@@ -128,6 +129,7 @@ final class APIClient {
 
             // Log if enabled
             if HTTPLogger.shared.isEnabled {
+                loggedResponse = true
                 HTTPLogger.shared.log(
                     method: request.httpMethod ?? "GET",
                     url: url,
@@ -158,8 +160,8 @@ final class APIClient {
                 throw APIError.decodingError(error)
             }
         } catch let error as APIError {
-            // Log errors too
-            if HTTPLogger.shared.isEnabled {
+            // Only log if we didn't already log the HTTP response above.
+            if !loggedResponse && HTTPLogger.shared.isEnabled {
                 let duration = CFAbsoluteTimeGetCurrent() - startTime
                 HTTPLogger.shared.log(
                     method: request.httpMethod ?? "GET",
@@ -389,17 +391,27 @@ final class APIClient {
     }
 
     func unsavePost(postId: String) async throws {
-        try await requestVoid("/api/saved-posts/\(postId)", method: "DELETE")
+        // Send postId in the query string so RSS URL GUIDs containing `/` don't
+        // break Express path routing or URL construction.
+        var components = URLComponents()
+        components.path = "/api/saved-posts"
+        components.queryItems = [URLQueryItem(name: "postId", value: postId)]
+        guard let endpoint = components.string else {
+            throw APIError.invalidURL
+        }
+        try await requestVoid(endpoint, method: "DELETE")
     }
 
     // MARK: - Poll Endpoints
 
     func triggerPoll(source: SourceType? = nil) async throws {
         var endpoint = "/api/poll"
+        var body: Data? = nil
         if let source {
             endpoint += "?source=\(source.rawValue)"
+            body = try JSONSerialization.data(withJSONObject: ["source": source.rawValue])
         }
-        try await requestVoid(endpoint, method: "POST")
+        try await requestVoid(endpoint, method: "POST", body: body)
     }
 
     func testPoll(source: SourceType) async throws -> TestPollResponse {

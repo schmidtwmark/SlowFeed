@@ -115,13 +115,22 @@ struct DigestView: View {
         digest.source == .bluesky || digest.source == .mastodon
     }
 
-    /// All post IDs in order (including thread replies for threaded sources).
+    /// Posts ordered the same way `GroupedPostsView` renders them (by subreddit
+    /// on Reddit, by channel + publishedAt on Discord) so j/k and skip move in
+    /// visual order.
+    private var visualGroupedPosts: [DigestPost] {
+        guard let posts = digest.posts else { return [] }
+        guard digest.source == .reddit || digest.source == .discord else { return posts }
+        return GroupedPostsView.orderedGroups(posts: posts, source: digest.source).flatMap(\.posts)
+    }
+
+    /// All post IDs in visual order (including thread replies for threaded sources).
     private var allPostIds: [String] {
         guard let posts = digest.posts else { return [] }
         if isThreadedSource {
             return posts.flatMap { flattenThread($0) }.map(\.post.postId)
         } else {
-            return posts.map(\.postId)
+            return visualGroupedPosts.map(\.postId)
         }
     }
 
@@ -131,7 +140,7 @@ struct DigestView: View {
         if isThreadedSource {
             return posts.flatMap { flattenThread($0) }.filter(\.isThreadRoot).map(\.post.postId)
         } else {
-            return posts.map(\.postId)
+            return visualGroupedPosts.map(\.postId)
         }
     }
 
@@ -785,7 +794,7 @@ struct GroupedPostsView: View {
     var imageNamespace: Namespace.ID?
     var onSelectImage: (([PostMedia], Int) -> Void)?
 
-    private var groups: [PostGroup] {
+    fileprivate static func orderedGroups(posts: [DigestPost], source: SourceType) -> [PostGroup] {
         var groupMap: [(key: String, posts: [DigestPost])] = []
         var seen: [String: Int] = [:]
 
@@ -807,6 +816,10 @@ struct GroupedPostsView: View {
         }
 
         return groupMap.map { PostGroup(name: $0.key, posts: source == .discord ? $0.posts.sorted { ($0.publishedAt ?? .distantPast) < ($1.publishedAt ?? .distantPast) } : $0.posts) }
+    }
+
+    private var groups: [PostGroup] {
+        Self.orderedGroups(posts: posts, source: source)
     }
 
     var body: some View {
@@ -1220,7 +1233,7 @@ struct CommentsView: View {
                 .fontWeight(.semibold)
                 .foregroundStyle(.secondary)
 
-            ForEach(comments, id: \.author) { comment in
+            ForEach(Array(comments.enumerated()), id: \.offset) { _, comment in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         Text("u/\(comment.author)")

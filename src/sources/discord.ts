@@ -361,11 +361,11 @@ function describeMessageShape(message: DiscordMessage): string {
  * Detect the source provider from a Discord embed's provider field or URL patterns
  */
 function detectProvider(embed: DiscordMessage['embeds'][0]): string | null {
-  const providerName = embed.provider?.name?.toLowerCase();
+  const providerName = embed.provider?.name?.toLowerCase().trim();
   if (providerName) {
-    if (providerName.includes('twitter') || providerName.includes('x')) return 'Twitter';
+    if (providerName.includes('twitter') || providerName === 'x' || /\bx\.com\b/.test(providerName)) return 'Twitter';
     if (providerName.includes('youtube')) return 'YouTube';
-    if (providerName.includes('instagram')) return 'Instagram';
+    if (providerName.includes('instagram') || providerName.includes('instafix')) return 'Instagram';
     if (providerName.includes('bluesky') || providerName.includes('bsky')) return 'Bluesky';
     if (providerName.includes('reddit')) return 'Reddit';
     if (providerName.includes('tiktok')) return 'TikTok';
@@ -466,8 +466,7 @@ export async function pollDiscord(): Promise<DigestPost[]> {
 
   const token = await getDiscordToken();
   if (!token) {
-    logger.warn('Discord enabled but no token configured');
-    return [];
+    throw new Error('Discord is enabled but no Discord token is configured. Add one in Settings → Discord.');
   }
 
   let selectedChannels: SelectedChannel[] = [];
@@ -487,6 +486,8 @@ export async function pollDiscord(): Promise<DigestPost[]> {
 
   const digestPosts: DigestPost[] = [];
   const topN = config.discord_top_n || 20;
+  let failedChannels = 0;
+  let lastChannelError: Error | null = null;
 
   for (const channel of selectedChannels) {
     try {
@@ -556,22 +557,17 @@ export async function pollDiscord(): Promise<DigestPost[]> {
           const provider = detectProvider(embed);
 
           if (provider === 'YouTube' && embed.video) {
-            // YouTube: extract video as PostMedia for inline playback
+            // YouTube watch URLs are HTML pages (not direct media streams that
+            // AVPlayer can play), so emit a link card with the poster thumbnail
+            // instead of a broken `type: 'video'` media entry.
             const videoId = extractYouTubeVideoId(embed.url || embed.video.url);
-            if (videoId) {
-              media.push({
-                type: 'video',
-                url: embed.url || embed.video.url,
-                thumbnailUrl: embed.thumbnail?.url || `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`,
-              });
-            }
-            // Also add as a link_card for title/description context
+            const thumb = embed.thumbnail?.url || (videoId ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg` : undefined);
             embeds.push({
               type: 'link_card',
               title: embed.title,
               description: embed.description,
-              url: embed.url,
-              imageUrl: embed.thumbnail?.url,
+              url: embed.url || embed.video.url,
+              imageUrl: thumb,
               provider: 'YouTube',
             });
           } else if (provider === 'Instagram') {
@@ -640,7 +636,19 @@ export async function pollDiscord(): Promise<DigestPost[]> {
       await new Promise(resolve => setTimeout(resolve, 300));
     } catch (err) {
       logger.error(`Failed to fetch messages from channel ${channel.channelId}:`, err);
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      // An invalid token affects every channel — fail immediately so an error
+      // digest surfaces in the feed instead of silently returning [].
+      if (errorObj.message.includes('Invalid Discord token')) {
+        throw errorObj;
+      }
+      failedChannels++;
+      lastChannelError = errorObj;
     }
+  }
+
+  if (failedChannels === selectedChannels.length && lastChannelError) {
+    throw new Error(`All ${selectedChannels.length} Discord channel(s) failed to poll: ${lastChannelError.message}`);
   }
 
   logger.info(`Discord poll complete: found ${digestPosts.length} messages`);

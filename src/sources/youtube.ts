@@ -101,7 +101,7 @@ async function fetchPage(url: string): Promise<string> {
     headers['Cookie'] = cookies;
   }
 
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
 
   if (!response.ok) {
     throw new Error(`Failed to fetch ${url}: ${response.status}`);
@@ -363,8 +363,7 @@ export async function pollYouTube(): Promise<DigestPost[]> {
   const cookies = await getYouTubeCookies();
 
   if (!cookies) {
-    logger.warn('YouTube cookies not configured - cannot access subscriptions feed');
-    return [];
+    throw new Error('YouTube is enabled but no cookies are configured — supply browser cookies in Settings → YouTube.');
   }
 
   logger.info('Polling YouTube subscriptions...');
@@ -376,15 +375,15 @@ export async function pollYouTube(): Promise<DigestPost[]> {
     // Check if we're actually logged in
     const hasSignIn = html.includes('>Sign in<');
     const hasAvatar = html.includes('avatar-btn') || html.includes('yt-img-shadow');
-    if (hasSignIn && !hasAvatar) {
-      logger.warn('YouTube cookies may be invalid - page appears to show logged out state');
-    }
-
     const videos = extractVideos(html);
     logger.info(`Found ${videos.length} videos in YouTube subscriptions`);
 
+    if ((hasSignIn && !hasAvatar) || (videos.length === 0 && hasSignIn)) {
+      throw new Error('YouTube cookies appear expired or rejected (subscriptions page showed a logged-out state). Re-export cookies in Settings → YouTube.');
+    }
+
     if (videos.length === 0) {
-      logger.warn('No videos found - check if cookies are valid');
+      throw new Error('YouTube returned no videos from the subscriptions feed. Cookies may have expired — re-export them in Settings → YouTube.');
     }
 
     const digestPosts: DigestPost[] = [];

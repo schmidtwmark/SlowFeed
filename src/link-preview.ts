@@ -21,6 +21,16 @@ const INSTAGRAM_RE =
 
 const FETCH_TIMEOUT_MS = 4000;
 
+const MAX_CACHE_ENTRIES = 500;
+
+function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 /** Process-wide cache so the same URL isn't fetched multiple times in
  *  one poll run (the same Tenor link can show up across many posts).
  *  `null` means "we tried and there's nothing". */
@@ -53,10 +63,14 @@ function extractOgImage(html: string): string | undefined {
 /** Minimal entity decoder for og:image URL values (Tenor and others
  *  often serve `&amp;` for query separators). `&amp;` goes last so
  *  `&amp;quot;` decodes to `&quot;`, not `"`. */
+function safeFromCodePoint(code: number): string {
+  return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+}
+
 function decodeHTMLEntities(s: string): string {
   return s
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => safeFromCodePoint(Number(dec)))
     .replace(/&quot;/g, '"')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -76,7 +90,7 @@ function extractMetaTags(html: string): Map<string, string> {
   return tags;
 }
 
-async function fetchOgImage(url: string): Promise<string | undefined> {
+async function fetchOgImage(url: string, useBotUA = false): Promise<string | undefined> {
   if (cache.has(url)) {
     const v = cache.get(url);
     return v === null ? undefined : v ?? undefined;
@@ -87,24 +101,26 @@ async function fetchOgImage(url: string): Promise<string | undefined> {
   try {
     const res = await fetch(url, {
       headers: {
-        'User-Agent': USER_AGENT,
+        'User-Agent': useBotUA ? PREVIEW_BOT_USER_AGENT : USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml',
       },
       signal: controller.signal,
     });
     if (!res.ok) {
-      cache.set(url, null);
+      // Only cache permanent client misses; let transient 429/5xx retry later.
+      if (res.status === 404 || res.status === 410) {
+        setBounded(cache, url, null);
+      }
       return undefined;
     }
     // og:image is in <head>; reading the first chunk and stopping is enough
     // for most pages, but `res.text()` is simpler and the timeout caps it.
     const html = await res.text();
     const img = extractOgImage(html);
-    cache.set(url, img ?? null);
+    setBounded(cache, url, img ?? null);
     return img;
   } catch (err) {
     logger.debug(`Link preview fetch failed for ${url}: ${(err as Error).message}`);
-    cache.set(url, null);
     return undefined;
   } finally {
     clearTimeout(timeout);
@@ -133,7 +149,7 @@ export async function findLinkThumbnails(text: string): Promise<ResolvedLinkThum
     if (seen.has(url)) continue;
     seen.add(url);
     work.push(
-      fetchOgImage(url).then(img => (img ? { pageUrl: url, imageUrl: img, service: 'instagram' } : null))
+      fetchOgImage(url, true).then(img => (img ? { pageUrl: url, imageUrl: img, service: 'instagram' } : null))
     );
   }
 
@@ -203,6 +219,7 @@ export async function fetchInstagramPreview(url: string): Promise<InstagramPrevi
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   let preview: InstagramPreview | null = null;
+  let shouldCache = false;
   try {
     const res = await fetch(url, {
       headers: {
@@ -215,14 +232,18 @@ export async function fetchInstagramPreview(url: string): Promise<InstagramPrevi
     // the MP4 — don't download it.
     if (res.ok && res.headers.get('content-type')?.includes('text/html')) {
       preview = parseInstagramPreview(extractMetaTags(await res.text()));
+      shouldCache = true;
     } else {
       await res.body?.cancel();
+      if (res.status === 404 || res.status === 410) shouldCache = true;
     }
   } catch (err) {
     logger.debug(`Instagram preview fetch failed for ${url}: ${(err as Error).message}`);
   } finally {
     clearTimeout(timeout);
   }
-  instagramCache.set(url, preview);
+  if (shouldCache) {
+    setBounded(instagramCache, url, preview);
+  }
   return preview ?? undefined;
 }
