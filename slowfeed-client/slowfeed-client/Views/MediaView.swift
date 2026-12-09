@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 import UniformTypeIdentifiers
 import Photos
 #if os(macOS)
@@ -167,6 +168,33 @@ enum MediaOperations {
             URLQueryItem(name: "cid", value: cid),
         ]
         return comps?.url
+    }
+
+    /// Inverse of `blueskyBlobURL`: Bluesky `com.atproto.sync.getBlob`
+    /// responses don't support HTTP byte-range requests (`206 Partial Content`),
+    /// so `AVPlayer` rejects them with `OSStatus -12939` ("Operation Stopped").
+    /// Discord's `@Embedded` bot posts Bluesky videos as `getBlob` URLs, so
+    /// rewrite them to Bluesky's HLS playlist for streaming playback.
+    static func blueskyPlaylistURL(forBlob urlString: String) -> URL? {
+        guard let comps = URLComponents(string: urlString),
+              comps.path.hasSuffix("/com.atproto.sync.getBlob"),
+              let did = comps.queryItems?.first(where: { $0.name == "did" })?.value,
+              let cid = comps.queryItems?.first(where: { $0.name == "cid" })?.value,
+              did.hasPrefix("did:"), !cid.isEmpty else { return nil }
+        let encodedDid = did.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)?
+            .replacingOccurrences(of: ":", with: "%3A") ?? did
+        return URL(string: "https://video.bsky.app/watch/\(encodedDid)/\(cid)/playlist.m3u8")
+    }
+
+    /// Normalize a stored `PostMedia.url` into a URL `AVPlayer` can stream:
+    /// decodes leftover `&amp;` HTML entities (older Reddit `hls_url` payloads)
+    /// and rewrites Bluesky `getBlob` URLs to their HLS playlists.
+    static func playableVideoURL(for urlString: String) -> URL? {
+        let decoded = urlString.replacingOccurrences(of: "&amp;", with: "&")
+        if let playlist = blueskyPlaylistURL(forBlob: decoded) {
+            return playlist
+        }
+        return URL(string: decoded)
     }
 
     /// Produce a local, saveable video FILE for `media`.
@@ -639,7 +667,9 @@ struct NativePlayerView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        nsView.player = player
+        if nsView.player !== player {
+            nsView.player = player
+        }
     }
 }
 #endif
@@ -668,7 +698,7 @@ struct InlineVideoPlayer: View {
             .contentShape(Rectangle())
             .onTapGesture { showFullscreen = true }
             .task {
-                guard let url = URL(string: media.url),
+                guard let url = MediaOperations.playableVideoURL(for: media.url),
                       let ratio = await Self.loadAspectRatio(for: url),
                       ratio > 0 else { return }
                 aspectRatio = ratio
@@ -827,8 +857,20 @@ struct FullscreenVideoView: View {
     #endif
 
     private func setupPlayer() {
-        guard let url = URL(string: media.url) else { return }
+        guard let url = MediaOperations.playableVideoURL(for: media.url) else { return }
+        #if !os(macOS)
+        // Default iOS audio session is `.soloAmbient`, which obeys the
+        // hardware Silent Mode switch / Action Button and silences all
+        // AVPlayer output on phone speakers. Switch to `.playback` so
+        // explicitly-opened fullscreen videos play with sound, matching
+        // Safari, Photos, Reddit, Discord, and Bluesky.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+        #endif
         let p = AVPlayer(url: url)
+        p.isMuted = false
+        p.volume = 1.0
         loopObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: p.currentItem,
@@ -848,6 +890,9 @@ struct FullscreenVideoView: View {
             loopObserver = nil
         }
         player = nil
+        #if !os(macOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 }
 

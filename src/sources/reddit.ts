@@ -428,13 +428,13 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
       || crosspost?.secure_media?.reddit_video;
 
     if (redditVideo?.hls_url) {
-      videoUrl = redditVideo.hls_url;
+      videoUrl = redditVideo.hls_url.replace(/&amp;/g, '&');
       // HLS can't be saved as a file — carry the direct MP4 too so the
       // client's Save to Photos / Files has downloadable bytes (video-only;
       // the client muxes in the audio track).
-      videoDownloadUrl = redditVideo.fallback_url || null;
+      videoDownloadUrl = redditVideo.fallback_url?.replace(/&amp;/g, '&') || null;
     } else if (redditVideo?.fallback_url) {
-      videoUrl = redditVideo.fallback_url;
+      videoUrl = redditVideo.fallback_url.replace(/&amp;/g, '&');
     }
 
     // Extract preview URL (for videos and other content)

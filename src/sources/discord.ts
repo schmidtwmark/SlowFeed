@@ -238,6 +238,26 @@ function plainCardText(markdown: string): string {
     .trim();
 }
 
+/** Rewrite a Bluesky `com.atproto.sync.getBlob` video URL into its HLS
+ *  playlist and poster frame. `getBlob` doesn't support HTTP byte-range
+ *  requests, so AVPlayer rejects it with OSStatus -12939. */
+function blueskyVideoFromBlobUrl(urlString: string): { playlistUrl: string; thumbnailUrl: string } | undefined {
+  try {
+    const u = new URL(urlString);
+    if (!u.pathname.endsWith('/com.atproto.sync.getBlob')) return undefined;
+    const did = u.searchParams.get('did');
+    const cid = u.searchParams.get('cid');
+    if (!did?.startsWith('did:') || !cid) return undefined;
+    const base = `https://video.bsky.app/watch/${encodeURIComponent(did)}/${encodeURIComponent(cid)}`;
+    return {
+      playlistUrl: `${base}/playlist.m3u8`,
+      thumbnailUrl: `${base}/thumbnail.jpg`,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** A gallery item or thumbnail as post media. Items uploaded with the message
  *  are skipped: they're already in `attachments`. */
 function componentMedia(
@@ -251,6 +271,18 @@ function componentMedia(
   if (!url) return undefined;
 
   const isVideo = item.content_type?.startsWith('video/') || /\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(url);
+  if (isVideo) {
+    const bsky = blueskyVideoFromBlobUrl(url);
+    if (bsky) {
+      return {
+        type: 'video',
+        url: bsky.playlistUrl,
+        downloadUrl: url,
+        thumbnailUrl: bsky.thumbnailUrl,
+        ...(alt ? { alt } : {}),
+      };
+    }
+  }
   // Only Discord's own proxy can produce a still frame.
   const proxied = item.proxy_url ?? (url.startsWith('https://cdn.discordapp.com/') ? url : undefined);
   return {
