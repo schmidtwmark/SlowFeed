@@ -197,6 +197,18 @@ enum MediaOperations {
         return URL(string: decoded)
     }
 
+    /// Async version of `playableVideoURL(for:)` that also resolves Discord
+    /// embed-mirror URLs (e.g. `kkinstagram.com`, `ddinstagram.com`,
+    /// `vxtwitter.com`, `fxtwitter.com`). Those mirrors check `User-Agent` and
+    /// only redirect to the direct MP4 for `Discordbot`; `AVPlayer`'s
+    /// `AppleCoreMedia` UA gets an HTML webpage instead and fails to play.
+    /// Resolved at playback/save time (not poll time) because upstream CDN
+    /// links (`fbcdn.net`) expire after ~9 hours.
+    static func resolvePlayableVideoURL(for urlString: String) async -> URL? {
+        guard let url = playableVideoURL(for: urlString) else { return nil }
+        return await VideoMirrorResolver.shared.resolve(url)
+    }
+
     /// Produce a local, saveable video FILE for `media`.
     ///
     /// Reddit videos play from an HLS manifest — downloading that URL yields
@@ -215,7 +227,7 @@ enum MediaOperations {
                 sourceURL = blueskyBlobURL(forPlaylist: media.url)
             }
         } else {
-            sourceURL = URL(string: media.url)
+            sourceURL = await resolvePlayableVideoURL(for: media.url)
         }
         guard let sourceURL else { return nil }
         guard let videoData = await download(from: sourceURL) else { return nil }
@@ -407,6 +419,116 @@ enum MediaOperations {
         return top
     }
     #endif
+}
+
+/// Resolves Discord embed-mirror URLs (like `kkinstagram.com`) to their direct
+/// video stream URLs using a `Discordbot` User-Agent without downloading the
+/// video body. Results are cached for 1 hour so repeat plays/saves/aspect loads
+/// reuse the same CDN URL while still staying well within `fbcdn.net` TTLs.
+private actor VideoMirrorResolver {
+    static let shared = VideoMirrorResolver()
+
+    private static let mirrorDomains = [
+        "kkinstagram.com", "ddinstagram.com", "eeinstagram.com",
+        "vxinstagram.com", "instagramez.com", "zzinstagram.com",
+        "vxtwitter.com", "fxtwitter.com", "fixupx.com",
+        "vxtiktok.com",
+    ]
+    private static let discordBotUA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+    private static let cacheTTL: TimeInterval = 3600
+
+    private var cache: [URL: (resolved: URL, expiresAt: Date)] = [:]
+
+    private static func isMirror(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return mirrorDomains.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    func resolve(_ url: URL) async -> URL {
+        guard Self.isMirror(url) else { return url }
+        let now = Date()
+        if let hit = cache[url], hit.expiresAt > now {
+            return hit.resolved
+        }
+
+        let resolved = await Self.followWithDiscordBotUA(url) ?? url
+        if resolved != url {
+            cache[url] = (resolved, now.addingTimeInterval(Self.cacheTTL))
+        }
+        return resolved
+    }
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func followWithDiscordBotUA(_ initialURL: URL) async -> URL? {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var current = initialURL
+        for _ in 0..<3 {
+            var req = URLRequest(url: current)
+            req.httpMethod = "GET"
+            req.setValue(discordBotUA, forHTTPHeaderField: "User-Agent")
+            // Limit body bytes in case a mirror returns a direct 200 MP4.
+            req.setValue("bytes=0-16383", forHTTPHeaderField: "Range")
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return nil }
+                if (300..<400).contains(http.statusCode),
+                   let loc = http.value(forHTTPHeaderField: "Location"),
+                   let next = URL(string: loc, relativeTo: current)?.absoluteURL {
+                    if !isMirror(next) {
+                        return next
+                    }
+                    current = next
+                    continue
+                }
+                let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                if contentType.contains("video/") {
+                    return current
+                }
+                if contentType.contains("text/html"),
+                   let html = String(data: data, encoding: .utf8),
+                   let ogVideo = extractOgVideo(from: html),
+                   let videoURL = URL(string: ogVideo, relativeTo: current)?.absoluteURL {
+                    return videoURL
+                }
+                return nil
+            } catch {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func extractOgVideo(from html: String) -> String? {
+        let patterns = [
+            #"<meta[^>]+property\s*=\s*["']og:video:secure_url["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+            #"<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:video:secure_url["']"#,
+            #"<meta[^>]+property\s*=\s*["']og:video["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+            #"<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:video["']"#,
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+               let range = Range(match.range(at: 1), in: html) {
+                return String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
+            }
+        }
+        return nil
+    }
 }
 
 /// Reusable copy / save / share menu items for a single `PostMedia`.
@@ -721,6 +843,7 @@ struct InlineVideoPlayer: View {
     @Environment(\.openURL) private var openURL
     /// Falls back to 16:9 until the asset's natural size loads.
     @State private var aspectRatio: CGFloat = 16.0 / 9.0
+    @State private var generatedPoster: CGImage?
     @State private var showFullscreen = false
 
     /// YouTube watch/shorts URLs are HTML pages, not direct streams that
@@ -746,10 +869,13 @@ struct InlineVideoPlayer: View {
             }
             .task {
                 guard externalVideoURL == nil,
-                      let url = MediaOperations.playableVideoURL(for: media.url),
-                      let ratio = await Self.loadAspectRatio(for: url),
-                      ratio > 0 else { return }
-                aspectRatio = ratio
+                      let url = await MediaOperations.resolvePlayableVideoURL(for: media.url) else { return }
+                if let ratio = await Self.loadAspectRatio(for: url), ratio > 0 {
+                    aspectRatio = ratio
+                }
+                if media.thumbnailUrl == nil {
+                    generatedPoster = await Self.generatePoster(for: url)
+                }
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $showFullscreen) {
@@ -774,6 +900,10 @@ struct InlineVideoPlayer: View {
                         .aspectRatio(aspectRatio, contentMode: .fit)
                 }
                 .aspectRatio(contentMode: .fit)
+            } else if let generatedPoster {
+                Image(decorative: generatedPoster, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
             } else {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(.quaternary)
@@ -785,6 +915,16 @@ struct InlineVideoPlayer: View {
                 .foregroundStyle(.white.opacity(0.9))
                 .shadow(radius: 4)
         }
+    }
+
+    /// Generate a first-frame poster for videos that didn't ship a thumbnailUrl
+    /// (e.g. `kkinstagram.com` reels from Discord).
+    static func generatePoster(for url: URL) async -> CGImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 720, height: 720)
+        return try? await generator.image(at: .zero).image
     }
 
     /// Load the asset's natural aspect ratio, honoring `preferredTransform` so
@@ -868,7 +1008,7 @@ struct FullscreenVideoView: View {
         // visual feedback as the user drags. Photos-app-style. (MAR-75)
         .simultaneousGesture(dismissDragGesture())
         #endif
-        .onAppear { setupPlayer() }
+        .task { await setupPlayer() }
         .onDisappear { teardownPlayer() }
     }
 
@@ -904,8 +1044,9 @@ struct FullscreenVideoView: View {
     }
     #endif
 
-    private func setupPlayer() {
-        guard let url = MediaOperations.playableVideoURL(for: media.url) else { return }
+    private func setupPlayer() async {
+        guard let url = await MediaOperations.resolvePlayableVideoURL(for: media.url),
+              !Task.isCancelled else { return }
         #if !os(macOS)
         // Default iOS audio session is `.soloAmbient`, which obeys the
         // hardware Silent Mode switch / Action Button and silences all
