@@ -328,6 +328,11 @@ struct SourceSettingsView: View {
     @State private var isTestRunning = false
     @State private var testRunResult: Digest?
     @State private var testRunError: String?
+    @State private var testRunWarning: String?
+
+    private var hasChromeDbscCookies: Bool {
+        cookies.contains("__Secure-1PSIDRTS") || cookies.contains("__Secure-3PSIDRTS")
+    }
 
     var body: some View {
         Form {
@@ -391,6 +396,12 @@ struct SourceSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+
+                    if let testRunWarning {
+                        Label(testRunWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 } footer: {
                     Text("Polls this source and shows results without saving anything.")
                 }
@@ -398,9 +409,23 @@ struct SourceSettingsView: View {
         }
         .sheet(item: $testRunResult) { digest in
             NavigationStack {
-                DigestView(digest: digest)
-                    .environment(appState)
-                    .navigationTitle("Test Run — \(source.displayName)")
+                VStack(spacing: 0) {
+                    if let testRunWarning {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(testRunWarning)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .background(Color.orange.opacity(0.14))
+                    }
+                    DigestView(digest: digest)
+                        .environment(appState)
+                }
+                .navigationTitle("Test Run — \(source.displayName)")
                     #if os(macOS)
                     .navigationSubtitle("\(digest.postCount) posts")
                     #else
@@ -495,21 +520,30 @@ struct SourceSettingsView: View {
             TextEditor(text: $cookies)
                 .frame(minHeight: 100)
 
+            if hasChromeDbscCookies {
+                Label(
+                    "Chrome session-bound cookies detected (__Secure-1PSIDRTS). Chrome expires these after ~10 minutes — export from a Safari or Firefox Private Window instead.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+
             CookieGuide(
                 summary: "How to get long-lasting YouTube cookies",
-                intro: "Use an incognito / private window to get cookies that last months instead of days:",
+                intro: "Use a Safari or Firefox Private Window (avoid Chrome — Chrome’s DBSC binds sessions to your device and expires exported cookies after ~10 minutes):",
                 steps: [
-                    "Install a cookie-export extension like \"Get cookies.txt LOCALLY\" (Chrome) or \"cookies.txt\" (Firefox).",
-                    "Open a new incognito / private browsing window.",
-                    "Go to accounts.google.com and log in.",
-                    "Navigate to youtube.com/robots.txt.",
-                    "Click the cookie-export extension and export cookies for the current site.",
-                    "Immediately close the incognito window — do not browse further.",
-                    "Paste the exported cookies.txt content here.",
+                    "In Safari, enable Web Inspector once: Settings → Advanced → Show features for web developers.",
+                    "Open a New Private Window (⇧⌘N) and sign in at accounts.google.com.",
+                    "Open Web Inspector (⌥⌘I) → Network tab, then go to youtube.com/robots.txt.",
+                    "Right-click the robots.txt request → Copy as cURL (or copy the Cookie request header).",
+                    "Immediately close the Private Window — do not browse YouTube.",
+                    "Paste the copied cURL command or Cookie header here and tap Save.",
                 ],
                 notes: [
-                    "Why incognito? Cookies from regular sessions are tied to your browsing activity and expire quickly. Incognito cookies created for a minimal session last much longer (often months).",
-                    "Format: Both Netscape cookies.txt format (from extensions) and raw Cookie-header format (from DevTools) are supported.",
+                    "Firefox works too: use a Private Window with the \"cookies.txt\" extension on youtube.com/robots.txt, then close the window immediately.",
+                    "Why not Chrome? Chrome enables Device Bound Session Credentials (DBSC), which expires exported YouTube cookies after ~10 minutes.",
+                    "Supported formats: Safari/Firefox \"Copy as cURL\", raw Cookie headers, and Netscape cookies.txt files.",
                 ]
             )
         } header: {
@@ -676,6 +710,7 @@ struct SourceSettingsView: View {
     private func runTestPoll() {
         isTestRunning = true
         testRunError = nil
+        testRunWarning = nil
         Task {
             do {
                 let response = try await appState.apiClient.testPoll(source: source)
@@ -692,6 +727,7 @@ struct SourceSettingsView: View {
                     posts: response.posts
                 )
                 await MainActor.run {
+                    testRunWarning = response.warning
                     testRunResult = digest
                     isTestRunning = false
                 }

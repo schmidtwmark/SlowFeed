@@ -17,16 +17,176 @@ interface YouTubeVideo {
   url: string;
 }
 
+const DBSC_COOKIE_NAMES = new Set(['__Secure-1PSIDRTS', '__Secure-3PSIDRTS']);
+
+const DBSC_WARNING =
+  'These cookies include Chrome’s short-lived session-bound token (__Secure-1PSIDRTS), which expires after ~10 minutes. Re-export from a Safari or Firefox Private Window so YouTube polling keeps working.';
+
+export interface YouTubeCookieInspection {
+  cookieHeader: string;
+  format: 'empty' | 'curl' | 'netscape' | 'header';
+  hasDbscCookies: boolean;
+  dbscExpired: boolean;
+  warning?: string;
+}
+
+/**
+ * Tokenize a shell command string (e.g., Safari/Chrome/Firefox "Copy as cURL"),
+ * supporting single quotes, ANSI-C $'...' quotes, double quotes, and backslash
+ * line continuations.
+ */
+function tokenizeShellArgs(command: string): string[] {
+  const unfolded = command.replace(/\\\r?\n/g, ' ');
+  const tokens: string[] = [];
+  let current = '';
+  let inToken = false;
+  let i = 0;
+
+  while (i < unfolded.length) {
+    const ch = unfolded[i];
+
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      i++;
+      continue;
+    }
+
+    inToken = true;
+
+    // ANSI-C quoting: $'...'
+    if (ch === '$' && unfolded[i + 1] === "'") {
+      i += 2;
+      while (i < unfolded.length && unfolded[i] !== "'") {
+        if (unfolded[i] === '\\' && i + 1 < unfolded.length) {
+          const esc = unfolded[i + 1];
+          if (esc === 'n') current += '\n';
+          else if (esc === 'r') current += '\r';
+          else if (esc === 't') current += '\t';
+          else current += esc;
+          i += 2;
+        } else {
+          current += unfolded[i];
+          i++;
+        }
+      }
+      if (i < unfolded.length && unfolded[i] === "'") i++;
+      continue;
+    }
+
+    // Single-quoted literal string
+    if (ch === "'") {
+      i++;
+      while (i < unfolded.length && unfolded[i] !== "'") {
+        current += unfolded[i];
+        i++;
+      }
+      if (i < unfolded.length && unfolded[i] === "'") i++;
+      continue;
+    }
+
+    // Double-quoted string
+    if (ch === '"') {
+      i++;
+      while (i < unfolded.length && unfolded[i] !== '"') {
+        if (unfolded[i] === '\\' && i + 1 < unfolded.length && '"\\$`'.includes(unfolded[i + 1])) {
+          current += unfolded[i + 1];
+          i += 2;
+        } else {
+          current += unfolded[i];
+          i++;
+        }
+      }
+      if (i < unfolded.length && unfolded[i] === '"') i++;
+      continue;
+    }
+
+    // Backslash escape outside quotes
+    if (ch === '\\' && i + 1 < unfolded.length) {
+      current += unfolded[i + 1];
+      i += 2;
+      continue;
+    }
+
+    current += ch;
+    i++;
+  }
+
+  if (inToken) {
+    tokens.push(current);
+  }
+
+  return tokens;
+}
+
+function isCurlFormat(cookies: string): boolean {
+  return /^\s*curl(?:\.exe)?(?:\s|$)/i.test(cookies);
+}
+
+function extractCookiesFromCurl(command: string): string {
+  const tokens = tokenizeShellArgs(command);
+  const parts: string[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if ((token === '-b' || token === '--cookie') && i + 1 < tokens.length) {
+      const val = tokens[++i].replace(/[\r\n]+/g, '').trim();
+      if (val.includes('=')) parts.push(val);
+    } else if (token.startsWith('--cookie=')) {
+      const val = token.slice('--cookie='.length).replace(/[\r\n]+/g, '').trim();
+      if (val.includes('=')) parts.push(val);
+    } else if ((token === '-H' || token === '--header') && i + 1 < tokens.length) {
+      const header = tokens[++i];
+      const match = header.match(/^cookie\s*:\s*(.+)$/is);
+      if (match) {
+        const val = match[1].replace(/[\r\n]+/g, '').trim();
+        if (val) parts.push(val);
+      }
+    } else if (token.startsWith('--header=')) {
+      const header = token.slice('--header='.length);
+      const match = header.match(/^cookie\s*:\s*(.+)$/is);
+      if (match) {
+        const val = match[1].replace(/[\r\n]+/g, '').trim();
+        if (val) parts.push(val);
+      }
+    }
+  }
+
+  return parts.join('; ');
+}
+
+function hasDbscCookieInHeader(cookieHeader: string): boolean {
+  for (const pair of cookieHeader.split(';')) {
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = pair.slice(0, eqIdx).trim();
+    if (DBSC_COOKIE_NAMES.has(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Parse Netscape cookies.txt format to HTTP Cookie header format
  * Netscape format: domain\tflag\tpath\tsecure\texpiry\tname\tvalue
  * Also handles space-separated format (tabs sometimes get converted to spaces in textareas)
  */
-function parseNetscapeCookies(cookiesTxt: string): string {
+function parseNetscapeCookies(cookiesTxt: string): {
+  cookieHeader: string;
+  hasDbscCookies: boolean;
+  dbscExpired: boolean;
+} {
   // Handle literal \n and \t (from shell args or env vars) as well as real ones
   const normalized = cookiesTxt.replace(/\\n/g, '\n').replace(/\\t/g, '\t');
   const lines = normalized.split('\n');
   const cookies: string[] = [];
+  let hasDbscCookies = false;
+  let dbscExpired = false;
+  const nowSec = Math.floor(Date.now() / 1000);
 
   for (const line of lines) {
     // Skip comments and empty lines
@@ -44,18 +204,25 @@ function parseNetscapeCookies(cookiesTxt: string): string {
 
     if (parts.length >= 7) {
       const domain = parts[0];
+      const expiry = parseInt(parts[4], 10);
       const name = parts[5];
       const value = parts[6];
 
       // Only include cookies for youtube.com and google.com domains
       if (name && value && (domain.includes('youtube.com') || domain.includes('google.com'))) {
         cookies.push(`${name}=${value}`);
+        if (DBSC_COOKIE_NAMES.has(name)) {
+          hasDbscCookies = true;
+          if (!Number.isNaN(expiry) && expiry > 0 && expiry <= nowSec) {
+            dbscExpired = true;
+          }
+        }
       }
     }
   }
 
   logger.debug(`Parsed ${cookies.length} YouTube/Google cookies from Netscape format`);
-  return cookies.join('; ');
+  return { cookieHeader: cookies.join('; '), hasDbscCookies, dbscExpired };
 }
 
 /**
@@ -71,34 +238,74 @@ function isNetscapeFormat(cookies: string): boolean {
   return (hasMultipleLines && hasDomainPattern) || (!looksLikeHeader && hasDomainPattern);
 }
 
-function getYouTubeCookies(): string {
+/**
+ * Parse and inspect stored YouTube cookies across all supported input formats:
+ * - Safari/Chrome/Firefox "Copy as cURL" command
+ * - Netscape cookies.txt export
+ * - Raw HTTP Cookie header (with or without leading "Cookie:")
+ */
+export function inspectYouTubeCookies(raw: string): YouTubeCookieInspection {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { cookieHeader: '', format: 'empty', hasDbscCookies: false, dbscExpired: false };
+  }
+
+  if (isCurlFormat(trimmed)) {
+    const cookieHeader = extractCookiesFromCurl(trimmed);
+    const hasDbscCookies = hasDbscCookieInHeader(cookieHeader);
+    return {
+      cookieHeader,
+      format: 'curl',
+      hasDbscCookies,
+      dbscExpired: false,
+      warning: hasDbscCookies ? DBSC_WARNING : undefined,
+    };
+  }
+
+  if (isNetscapeFormat(trimmed)) {
+    const { cookieHeader, hasDbscCookies, dbscExpired } = parseNetscapeCookies(trimmed);
+    return {
+      cookieHeader,
+      format: 'netscape',
+      hasDbscCookies,
+      dbscExpired,
+      warning: hasDbscCookies ? DBSC_WARNING : undefined,
+    };
+  }
+
+  const cookieHeader = trimmed
+    .replace(/^cookie\s*:\s*/i, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+  const hasDbscCookies = hasDbscCookieInHeader(cookieHeader);
+  return {
+    cookieHeader,
+    format: 'header',
+    hasDbscCookies,
+    dbscExpired: false,
+    warning: hasDbscCookies ? DBSC_WARNING : undefined,
+  };
+}
+
+export function getYouTubeCookieWarning(): string | undefined {
   try {
     const config = getConfig();
-    const cookies = config.youtube_cookies;
-    if (!cookies) return '';
-
-    // Auto-detect format and convert if needed
-    if (isNetscapeFormat(cookies)) {
-      return parseNetscapeCookies(cookies);
-    }
-
-    return cookies;
+    if (!config.youtube_cookies) return undefined;
+    return inspectYouTubeCookies(config.youtube_cookies).warning;
   } catch {
-    return '';
+    return undefined;
   }
 }
 
-async function fetchPage(url: string): Promise<string> {
-  const cookies = getYouTubeCookies();
-
+async function fetchPage(url: string, cookieHeader: string): Promise<string> {
   const headers: Record<string, string> = {
     'User-Agent': USER_AGENT,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.5',
   };
 
-  if (cookies) {
-    headers['Cookie'] = cookies;
+  if (cookieHeader) {
+    headers['Cookie'] = cookieHeader;
   }
 
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
@@ -360,30 +567,61 @@ export async function pollYouTube(): Promise<DigestPost[]> {
     return [];
   }
 
-  const cookies = await getYouTubeCookies();
+  const cookieInfo = inspectYouTubeCookies(config.youtube_cookies || '');
 
-  if (!cookies) {
+  if (cookieInfo.format === 'empty') {
     throw new Error('YouTube is enabled but no cookies are configured — supply browser cookies in Settings → YouTube.');
+  }
+
+  if (cookieInfo.format === 'curl' && !cookieInfo.cookieHeader) {
+    throw new Error('Pasted cURL command did not contain a Cookie header. Sign in to YouTube first, then right-click youtube.com/robots.txt → Copy as cURL in Settings → YouTube.');
+  }
+
+  if (!cookieInfo.cookieHeader) {
+    throw new Error('YouTube cookies could not be parsed — paste a Safari "Copy as cURL" command, raw Cookie header, or Netscape cookies.txt in Settings → YouTube.');
+  }
+
+  if (cookieInfo.hasDbscCookies) {
+    logger.warn('YouTube cookies contain Chrome DBSC short-lived tokens (__Secure-1PSIDRTS / __Secure-3PSIDRTS), which expire after ~10 minutes');
   }
 
   logger.info('Polling YouTube subscriptions...');
 
   try {
     // Fetch the subscriptions feed
-    const html = await fetchPage('https://www.youtube.com/feed/subscriptions');
+    const html = await fetchPage('https://www.youtube.com/feed/subscriptions', cookieInfo.cookieHeader);
 
-    // Check if we're actually logged in
+    // Check if we're actually logged in. Modern YouTube renders the logged-out
+    // prompt inside ytInitialData JSON ("LOGGED_IN":false / backgroundPromoRenderer)
+    // rather than literal ">Sign in<" HTML.
+    const loggedInMatch = html.match(/"LOGGED_IN"\s*:\s*(true|false)/);
+    const isLoggedOutFlag = loggedInMatch?.[1] === 'false';
+    const hasLoggedOutPromo =
+      html.includes('backgroundPromoRenderer') &&
+      (html.includes('Sign in to see updates') || html.includes('AVATAR_LOGGED_OUT'));
     const hasSignIn = html.includes('>Sign in<');
     const hasAvatar = html.includes('avatar-btn') || html.includes('yt-img-shadow');
     const videos = extractVideos(html);
     logger.info(`Found ${videos.length} videos in YouTube subscriptions`);
 
-    if ((hasSignIn && !hasAvatar) || (videos.length === 0 && hasSignIn)) {
-      throw new Error('YouTube cookies appear expired or rejected (subscriptions page showed a logged-out state). Re-export cookies in Settings → YouTube.');
+    const isLoggedOut =
+      isLoggedOutFlag ||
+      hasLoggedOutPromo ||
+      (hasSignIn && !hasAvatar) ||
+      (videos.length === 0 && hasSignIn);
+
+    if (isLoggedOut) {
+      if (cookieInfo.hasDbscCookies) {
+        throw new Error('YouTube cookies expired because they were exported from Chrome with Device Bound Session Credentials (10-minute __Secure-1PSIDRTS token). Re-export from a Safari or Firefox Private Window in Settings → YouTube.');
+      }
+      throw new Error('YouTube cookies appear expired or rejected (subscriptions page showed a logged-out state). Re-export from a Safari or Firefox Private Window in Settings → YouTube.');
     }
 
     if (videos.length === 0) {
-      throw new Error('YouTube returned no videos from the subscriptions feed. Cookies may have expired — re-export them in Settings → YouTube.');
+      if (cookieInfo.hasDbscCookies) {
+        throw new Error('YouTube returned no videos — stored cookies came from Chrome DBSC (10-minute __Secure-1PSIDRTS token). Re-export from a Safari or Firefox Private Window in Settings → YouTube.');
+      }
+      throw new Error('YouTube returned no videos from the subscriptions feed. Cookies may have expired — re-export from a Safari or Firefox Private Window in Settings → YouTube.');
     }
 
     const digestPosts: DigestPost[] = [];

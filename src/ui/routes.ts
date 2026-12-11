@@ -6,7 +6,7 @@ import { getAllSchedules, getScheduleById, createSchedule, updateSchedule, delet
 import { testBlueskyConnection, pollBluesky } from '../sources/bluesky.js';
 import { testDiscordConnection, fetchGuilds, fetchChannels, pollDiscord } from '../sources/discord.js';
 import { pollReddit } from '../sources/reddit.js';
-import { pollYouTube } from '../sources/youtube.js';
+import { pollYouTube, getYouTubeCookieWarning } from '../sources/youtube.js';
 import { logger, getLogs, clearLogs } from '../logger.js';
 import { getDigestItems, getDigestById, markDigestAsRead, markDigestAsUnread, updateScrollPosition, updateReadProgress, getDigestPosts, stripHtml, capThreadDepth } from '../digest.js';
 import { savePost, unsavePost, getSavedPosts, getSavedPostIds } from '../saved-posts.js';
@@ -728,7 +728,8 @@ export function createApiRouter(): Router {
       }
 
       const posts = await triggerTestPoll(source as SourceType);
-      res.json({ source, postCount: posts.length, posts });
+      const warning = source === 'youtube' ? getYouTubeCookieWarning() : undefined;
+      res.json({ source, postCount: posts.length, posts, ...(warning ? { warning } : {}) });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const stack = err instanceof Error ? err.stack : undefined;

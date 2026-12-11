@@ -255,6 +255,7 @@ struct TestPollResponse: Codable {
     let source: SourceType
     let postCount: Int
     let posts: [DigestPost]
+    let warning: String?
 }
 
 // MARK: - Saved Posts
