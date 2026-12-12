@@ -72,9 +72,9 @@ interface DiscordMessage {
     description?: string;
     url?: string;
     color?: number;
-    image?: { url: string; width?: number; height?: number };
-    thumbnail?: { url: string; width?: number; height?: number };
-    video?: { url: string; width?: number; height?: number };
+    image?: { url: string; proxy_url?: string; width?: number; height?: number };
+    thumbnail?: { url: string; proxy_url?: string; width?: number; height?: number };
+    video?: { url: string; proxy_url?: string; width?: number; height?: number };
     author?: { name?: string; url?: string; icon_url?: string };
     provider?: { name?: string; url?: string };
     footer?: { text?: string; icon_url?: string };
@@ -541,20 +541,44 @@ export async function pollDiscord(): Promise<DigestPost[]> {
         for (const embed of body.embeds ?? []) {
           const title = embed.title ?? embed.author?.name;
           const description = embedText(embed);
+          const provider = detectProvider(embed);
+          const imageUrl = embed.image?.url ?? embed.thumbnail?.url;
 
-          if (!title && !description && !embed.url) {
-            // Nothing to make a card from, but bots do post embeds that are
-            // just an image or video.
-            const imageUrl = embed.image?.url ?? embed.thumbnail?.url;
-            if (embed.video?.url) {
-              media.push({ type: 'video', url: embed.video.url, thumbnailUrl: imageUrl });
-            } else if (imageUrl) {
-              media.push({ type: 'image', url: imageUrl });
-            }
+          // Animated GIF embeds (Tenor/Giphy/Klipy `gifv`) carry a direct MP4
+          // in `embed.video.url` plus a poster frame in `thumbnail`.
+          if (embed.type === 'gifv' && embed.video?.url) {
+            media.push({ type: 'video', url: embed.video.url, thumbnailUrl: imageUrl });
             continue;
           }
 
-          const provider = detectProvider(embed);
+          // Bare image or non-YouTube bare video embeds (e.g., direct image/MP4
+          // URLs pasted into Discord, or bot media-only embeds) have no card
+          // text — promote them to `media` so they render inline as zoomable
+          // photos / playable videos and get indexed by OCR.
+          if (!title && !description) {
+            if (embed.video?.url && provider !== 'YouTube' && provider !== 'Instagram') {
+              const bsky = blueskyVideoFromBlobUrl(embed.video.url);
+              if (bsky) {
+                media.push({
+                  type: 'video',
+                  url: bsky.playlistUrl,
+                  downloadUrl: embed.video.url,
+                  thumbnailUrl: bsky.thumbnailUrl,
+                });
+              } else {
+                const videoThumb = imageUrl ?? (embed.video.proxy_url ? discordVideoThumbnailURL(embed.video.proxy_url) : undefined);
+                media.push({ type: 'video', url: embed.video.url, thumbnailUrl: videoThumb });
+              }
+              continue;
+            }
+            if (imageUrl && provider !== 'Instagram') {
+              media.push({ type: 'image', url: imageUrl });
+              continue;
+            }
+            if (!embed.url) {
+              continue;
+            }
+          }
 
           if (provider === 'YouTube' && embed.video) {
             // YouTube watch URLs are HTML pages (not direct media streams that

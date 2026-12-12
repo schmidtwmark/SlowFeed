@@ -93,6 +93,38 @@ struct PostView: View {
         post.metadata?.isError == true
     }
 
+    private func isBareImageEmbed(_ embed: PostEmbed) -> Bool {
+        embed.type != "quote" &&
+        embed.title == nil &&
+        embed.description == nil &&
+        embed.text == nil &&
+        embed.author == nil &&
+        embed.imageUrl != nil
+    }
+
+    private var effectiveMedia: [PostMedia] {
+        var result = post.media ?? []
+        let existingURLs = Set(result.map(\.url))
+        for embed in post.embeds ?? [] where isBareImageEmbed(embed) {
+            if let imageUrl = embed.imageUrl, !existingURLs.contains(imageUrl) {
+                result.append(PostMedia(
+                    type: "image",
+                    url: imageUrl,
+                    thumbnailUrl: nil,
+                    alt: nil,
+                    filename: nil,
+                    mimeType: nil,
+                    downloadUrl: nil
+                ))
+            }
+        }
+        return result
+    }
+
+    private var effectiveEmbeds: [PostEmbed] {
+        (post.embeds ?? []).filter { !isBareImageEmbed($0) }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             PostHeaderView(post: post, source: source, onOpenURL: { url in
@@ -149,9 +181,12 @@ struct PostView: View {
                     .tint(.accentColor)
             }
 
-            // Media
-            if let media = post.media, !media.isEmpty {
-                MediaView(media: media,
+            // Media (also promote bare image-only link_card embeds stored before
+            // the Discord poller promoted them server-side, so existing digests
+            // render as full zoomable photos instead of cramped link cards).
+            let mediaItems = effectiveMedia
+            if !mediaItems.isEmpty {
+                MediaView(media: mediaItems,
                           postTitle: post.title,
                           imageNamespace: imageNamespace,
                           onSelectImage: onSelectImage,
@@ -166,8 +201,9 @@ struct PostView: View {
             }
 
             // Embeds (quote posts, link cards from Discord embeds, etc.)
-            if let embeds = post.embeds, !embeds.isEmpty {
-                ForEach(Array(embeds.enumerated()), id: \.offset) { _, embed in
+            let remainingEmbeds = effectiveEmbeds
+            if !remainingEmbeds.isEmpty {
+                ForEach(Array(remainingEmbeds.enumerated()), id: \.offset) { _, embed in
                     EmbedView(embed: embed)
                 }
             }

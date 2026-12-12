@@ -64,7 +64,15 @@ struct CachedImage<Placeholder: View>: View {
                     .resizable()
                 #endif
             } else {
-                placeholder()
+                // Wrap the placeholder in a ZStack with a zero-size clear view
+                // so SwiftUI always mounts a concrete node and fires `.task(id: url)`.
+                // Without this, callers passing `{ EmptyView() }` (like LinkCardView
+                // and EmbedView.linkCardView) never trigger `.task` because `Group`
+                // drops modifiers when its body is `EmptyView`.
+                ZStack {
+                    Color.clear.frame(width: 0, height: 0)
+                    placeholder()
+                }
             }
         }
         // .task(id: url) reruns whenever the URL prop changes (e.g. the
