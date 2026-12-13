@@ -231,6 +231,21 @@ export async function startScheduler(options: { runInitialPoll?: boolean } = {})
   // Stop any existing jobs first
   stopScheduler();
 
+  // On process boot (when no poll can be running in-memory), close any orphaned
+  // `running` poll_runs left behind by a previous crash or deploy restart.
+  if (options.runInitialPoll && !pollRunLock) {
+    try {
+      const stale = await query(
+        `UPDATE poll_runs SET status = 'failed', completed_at = NOW() WHERE status = 'running'`
+      );
+      if ((stale.rowCount ?? 0) > 0) {
+        logger.warn(`Marked ${stale.rowCount} orphaned poll run(s) as failed on startup`);
+      }
+    } catch (err) {
+      logger.warn('Failed to clean up orphaned poll runs on startup:', err);
+    }
+  }
+
   // Load enabled schedules from database
   const schedules = await getEnabledSchedules();
 

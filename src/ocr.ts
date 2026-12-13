@@ -55,6 +55,38 @@ async function putCached(url: string, text: string): Promise<void> {
   );
 }
 
+/**
+ * Detect animated WebP (`RIFF....WEBPVP8X` with the `ANIM` flag bit `0x02` set).
+ * Leptonica's `pixReadMemWebP` cannot decode animated WebP files and throws a
+ * decode error inside the tesseract worker.
+ */
+function isAnimatedWebP(buf: Buffer): boolean {
+  if (
+    buf.byteLength >= 21 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP' &&
+    buf.toString('ascii', 12, 16) === 'VP8X'
+  ) {
+    return (buf[20] & 0x02) !== 0;
+  }
+  return false;
+}
+
+async function createOCRWorker(): Promise<Worker> {
+  // cachePath under tmp: the container filesystem is ephemeral and the app
+  // directory isn't reliably writable on Railway.
+  // errorHandler is REQUIRED: without it, tesseract.js's MessagePort handler
+  // throws worker rejections synchronously (`throw Error(data)`), crashing the
+  // entire Node process and aborting the active poll run.
+  return createWorker('eng', undefined, {
+    cachePath: os.tmpdir(),
+    errorHandler: (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.debug(`OCR worker error: ${msg}`);
+    },
+  });
+}
+
 async function downloadImage(url: string): Promise<Buffer | null> {
   try {
     const resp = await fetch(url, {
@@ -70,6 +102,7 @@ async function downloadImage(url: string): Promise<Buffer | null> {
     if (length > MAX_IMAGE_BYTES) return null;
     const buf = Buffer.from(await resp.arrayBuffer());
     if (buf.byteLength > MAX_IMAGE_BYTES) return null;
+    if (isAnimatedWebP(buf)) return null;
     return buf;
   } catch {
     return null;
@@ -111,11 +144,10 @@ export async function ocrImages(urls: string[]): Promise<Map<string, string>> {
 
   let worker: Worker | null = null;
   try {
-    // cachePath under tmp: the container filesystem is ephemeral and the app
-    // directory isn't reliably writable on Railway.
-    worker = await createWorker('eng', undefined, { cachePath: os.tmpdir() });
+    worker = await createOCRWorker();
   } catch (err) {
-    logger.warn(`OCR unavailable (worker init failed): ${(err as Error).message}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.warn(`OCR unavailable (worker init failed): ${msg}`);
     return results;
   }
 
@@ -138,7 +170,7 @@ export async function ocrImages(urls: string[]): Promise<Map<string, string>> {
           // A hung recognize() stays queued inside the single-threaded worker
           // and stalls every subsequent image unless we terminate and recreate it.
           await worker.terminate().catch(() => {});
-          worker = await createWorker('eng', undefined, { cachePath: os.tmpdir() });
+          worker = await createOCRWorker();
           continue;
         }
         const text = recognition.data.confidence >= MIN_CONFIDENCE
@@ -150,8 +182,14 @@ export async function ocrImages(urls: string[]): Promise<Map<string, string>> {
         await putCached(url, text);
         if (text) recognized++;
       } catch (err) {
-        // Leave uncached so a transient failure retries on the next poll.
-        logger.debug(`OCR failed for ${url}: ${(err as Error).message}`);
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.debug(`OCR failed for ${url}: ${msg}`);
+        // Undecodable images (e.g. corrupt/animated WebP) won't magically succeed
+        // later; cache empty text so we don't keep retrying them every poll.
+        if (/attempting to read image|decode failed/i.test(msg)) {
+          results.set(url, '');
+          await putCached(url, '').catch(() => {});
+        }
       }
     }
   } finally {
