@@ -209,6 +209,27 @@ enum MediaOperations {
         return await VideoMirrorResolver.shared.resolve(url)
     }
 
+    /// True when `media` plays from a streaming manifest (`.m3u8`) and has
+    /// an alternate direct-file source (`downloadUrl`, Reddit `v.redd.it`
+    /// DASH manifest, or Bluesky `getBlob`) that `localVideoFile(for:)` can
+    /// download/mux if the HLS playlist fails (e.g. Reddit's Fastly CDN
+    /// caching an S3 403 on `HLSPlaylist.m3u8`, or an expired `?a=` token
+    /// on an older saved post).
+    static func hasLocalFallback(for media: PostMedia) -> Bool {
+        guard isStreamingManifest(media.url) else { return false }
+        if let downloadUrl = media.downloadUrl, playableVideoURL(for: downloadUrl) != nil {
+            return true
+        }
+        if blueskyBlobURL(forPlaylist: media.url) != nil {
+            return true
+        }
+        if let url = playableVideoURL(for: media.url),
+           url.host?.contains("v.redd.it") == true {
+            return true
+        }
+        return false
+    }
+
     /// Produce a local, saveable video FILE for `media`.
     ///
     /// Reddit videos play from an HLS manifest — downloading that URL yields
@@ -218,19 +239,32 @@ enum MediaOperations {
     /// URLs (Discord, Tenor, GIFs) download as-is.
     static func localVideoFile(for media: PostMedia) async -> URL? {
         var sourceURL: URL?
+        var prefetchedDashFiles: [String]?
         if isStreamingManifest(media.url) {
             // Prefer an explicit direct file (Reddit sends one); otherwise try
-            // to recover Bluesky's original upload from its blob endpoint.
-            if let downloadUrl = media.downloadUrl, let url = URL(string: downloadUrl) {
+            // to recover from Reddit's DASH manifest (older digests) or
+            // Bluesky's blob endpoint.
+            if let downloadUrl = media.downloadUrl, let url = playableVideoURL(for: downloadUrl) {
                 sourceURL = url
+            } else if let url = playableVideoURL(for: media.url),
+                      url.host?.contains("v.redd.it") == true {
+                let base = url.deletingLastPathComponent()
+                let files = await redditDashBaseURLs(base: base)
+                prefetchedDashFiles = files
+                if let bestVideo = files
+                    .filter({ !$0.localizedCaseInsensitiveContains("audio") })
+                    .sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending })
+                    .first {
+                    sourceURL = base.appendingPathComponent(bestVideo)
+                }
             } else {
                 sourceURL = blueskyBlobURL(forPlaylist: media.url)
             }
         } else {
             sourceURL = await resolvePlayableVideoURL(for: media.url)
         }
-        guard let sourceURL else { return nil }
-        guard let videoData = await download(from: sourceURL) else { return nil }
+        guard let sourceURL, !Task.isCancelled else { return nil }
+        guard let videoData = await download(from: sourceURL), !Task.isCancelled else { return nil }
         // Never take the extension from the URL blindly: the blob endpoint's
         // path ends in `com.atproto.sync.getBlob`, whose "extension" would be
         // `getBlob` — enough to make AVFoundation read zero tracks.
@@ -241,18 +275,45 @@ enum MediaOperations {
         // Reddit hosts audio as a sibling file next to the video file.
         guard sourceURL.host?.contains("v.redd.it") == true else { return videoFile }
         let base = sourceURL.deletingLastPathComponent()
-        for name in await redditAudioFileNames(base: base) {
+        let audioCandidates: [String]
+        if let files = prefetchedDashFiles, !files.isEmpty {
+            audioCandidates = files
+                .filter { $0.localizedCaseInsensitiveContains("audio") }
+                .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        } else {
+            audioCandidates = await redditAudioFileNames(base: base)
+        }
+        for name in audioCandidates {
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: videoFile)
+                return nil
+            }
             guard let audioData = await download(from: base.appendingPathComponent(name)),
                   !audioData.isEmpty else { continue }
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: videoFile)
+                return nil
+            }
             let audioFile = writeTempFile(data: audioData, ext: "mp4")
             defer { try? FileManager.default.removeItem(at: audioFile) }
             if let muxed = await muxVideoAudio(videoFile: videoFile, audioFile: audioFile) {
                 try? FileManager.default.removeItem(at: videoFile)
+                if Task.isCancelled {
+                    try? FileManager.default.removeItem(at: muxed)
+                    return nil
+                }
                 return muxed
             }
             break // audio existed but mux failed — fall back to silent video
         }
         return videoFile
+    }
+
+    /// Read `<BaseURL>` entries from a `v.redd.it` DASH manifest.
+    private static func redditDashBaseURLs(base: URL) async -> [String] {
+        guard let data = await download(from: base.appendingPathComponent("DASHPlaylist.mpd")),
+              let manifest = String(data: data, encoding: .utf8) else { return [] }
+        return manifest.matches(of: #/<BaseURL>([^<]+)</BaseURL>/#).map { String($0.1) }
     }
 
     /// Audio files for the Reddit video at `base`, best quality first. Reddit
@@ -261,14 +322,11 @@ enum MediaOperations {
     /// DASH manifest lists. A video with no sound lists none. The fixed names
     /// are only for when the manifest can't be read.
     private static func redditAudioFileNames(base: URL) async -> [String] {
-        if let data = await download(from: base.appendingPathComponent("DASHPlaylist.mpd")),
-           let manifest = String(data: data, encoding: .utf8) {
-            let files = manifest.matches(of: #/<BaseURL>([^<]+)</BaseURL>/#).map { String($0.1) }
-            if !files.isEmpty {
-                return files
-                    .filter { $0.localizedCaseInsensitiveContains("audio") }
-                    .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
-            }
+        let files = await redditDashBaseURLs(base: base)
+        if !files.isEmpty {
+            return files
+                .filter { $0.localizedCaseInsensitiveContains("audio") }
+                .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
         }
         return ["CMAF_AUDIO_128.mp4", "CMAF_AUDIO_64.mp4",
                 "DASH_AUDIO_128.mp4", "DASH_AUDIO_64.mp4", "DASH_audio.mp4"]
@@ -870,11 +928,18 @@ struct InlineVideoPlayer: View {
             .task {
                 guard externalVideoURL == nil,
                       let url = await MediaOperations.resolvePlayableVideoURL(for: media.url) else { return }
+                let fallbackURL = media.downloadUrl.flatMap(MediaOperations.playableVideoURL(for:))
                 if let ratio = await Self.loadAspectRatio(for: url), ratio > 0 {
+                    aspectRatio = ratio
+                } else if let fallbackURL, let ratio = await Self.loadAspectRatio(for: fallbackURL), ratio > 0 {
                     aspectRatio = ratio
                 }
                 if media.thumbnailUrl == nil {
-                    generatedPoster = await Self.generatePoster(for: url)
+                    if let poster = await Self.generatePoster(for: url) {
+                        generatedPoster = poster
+                    } else if let fallbackURL {
+                        generatedPoster = await Self.generatePoster(for: fallbackURL)
+                    }
                 }
             }
             #if os(iOS)
@@ -956,6 +1021,7 @@ struct FullscreenVideoView: View {
 
     @State private var player: AVPlayer?
     @State private var loopObserver: NSObjectProtocol?
+    @State private var tempVideoURL: URL?
     #if !os(macOS)
     @State private var dismissDrag: CGSize = .zero
     @State private var backgroundOpacity: Double = 1.0
@@ -1057,7 +1123,36 @@ struct FullscreenVideoView: View {
         try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
         #endif
-        let p = AVPlayer(url: url)
+
+        let primaryItem = AVPlayerItem(url: url)
+        let primaryPlayer = AVPlayer(playerItem: primaryItem)
+
+        if MediaOperations.hasLocalFallback(for: media) {
+            // Wait for the manifest to load before presenting the player so a
+            // transient CDN 403 (e.g. Reddit Fastly caching an S3 AccessDenied
+            // on HLSPlaylist.m3u8) or an expired signed token on a saved post
+            // seamlessly falls back to the direct MP4 + muxed audio instead of
+            // showing AVPlayer's broken-play error screen.
+            let status = await Self.waitForStatus(of: primaryItem)
+            guard !Task.isCancelled else { return }
+            if status == .failed {
+                primaryPlayer.pause()
+                if let localURL = await MediaOperations.localVideoFile(for: media) {
+                    if Task.isCancelled {
+                        try? FileManager.default.removeItem(at: localURL)
+                        return
+                    }
+                    tempVideoURL = localURL
+                    startPlayback(AVPlayer(url: localURL))
+                    return
+                }
+            }
+        }
+
+        startPlayback(primaryPlayer)
+    }
+
+    private func startPlayback(_ p: AVPlayer) {
         p.isMuted = false
         p.volume = 1.0
         loopObserver = NotificationCenter.default.addObserver(
@@ -1072,6 +1167,65 @@ struct FullscreenVideoView: View {
         player = p
     }
 
+    /// Suspend until `item.status` leaves `.unknown`, or return `.unknown`
+    /// immediately if the enclosing Swift task is cancelled.
+    private static func waitForStatus(of item: AVPlayerItem) async -> AVPlayerItem.Status {
+        if item.status != .unknown { return item.status }
+
+        final class WaitState: @unchecked Sendable {
+            let lock = NSLock()
+            var observation: NSKeyValueObservation?
+            var continuation: CheckedContinuation<AVPlayerItem.Status, Never>?
+            var resumed = false
+
+            func finish(_ status: AVPlayerItem.Status) {
+                lock.lock()
+                guard !resumed else { lock.unlock(); return }
+                resumed = true
+                let obs = observation
+                let cont = continuation
+                observation = nil
+                continuation = nil
+                lock.unlock()
+                obs?.invalidate()
+                cont?.resume(returning: status)
+            }
+        }
+
+        let state = WaitState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                state.lock.lock()
+                if state.resumed {
+                    state.lock.unlock()
+                    cont.resume(returning: .unknown)
+                    return
+                }
+                state.continuation = cont
+                state.lock.unlock()
+
+                let obs = item.observe(\.status, options: [.initial, .new]) { observed, _ in
+                    if observed.status != .unknown {
+                        state.finish(observed.status)
+                    }
+                }
+                state.lock.lock()
+                if state.resumed {
+                    state.lock.unlock()
+                    obs.invalidate()
+                } else {
+                    state.observation = obs
+                    state.lock.unlock()
+                }
+                if Task.isCancelled {
+                    state.finish(.unknown)
+                }
+            }
+        } onCancel: {
+            state.finish(.unknown)
+        }
+    }
+
     private func teardownPlayer() {
         player?.pause()
         if let observer = loopObserver {
@@ -1079,6 +1233,10 @@ struct FullscreenVideoView: View {
             loopObserver = nil
         }
         player = nil
+        if let temp = tempVideoURL {
+            try? FileManager.default.removeItem(at: temp)
+            tempVideoURL = nil
+        }
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
