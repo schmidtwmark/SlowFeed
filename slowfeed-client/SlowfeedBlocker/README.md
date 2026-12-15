@@ -63,13 +63,24 @@ The blocked overlay's **Open Slowfeed** button navigates to `slowfeed://open`.
 The `slowfeed` URL scheme is registered on the app (Target → Info → URL Types,
 persisted via `slowfeed-client/Info.plist`), so the button launches the app.
 
+## Cookie & Session Sync (Slowfeed + ShelfSync)
+
+The popup also extracts browser cookies (including `HttpOnly` auth cookies via `browser.cookies.getAll`) and sends them to your configured backends:
+
+- **YouTube → Slowfeed** (`POST {slowfeedUrl}/api/config` with `youtube_cookies`)
+- **Reddit → Slowfeed** (`POST {slowfeedUrl}/api/config` with `reddit_cookies`)
+- **Goodreads → ShelfSync** (when open on `goodreads.com`, fetches all pages of your `to-read` shelf directly inside Safari's logged-in session and POSTs both the shelf HTML and cookies to `{shelfsyncUrl}/api/settings/goodreads/push` so AWS WAF never blocks syncing; also includes a cookie-only option)
+- **Current Site → Custom Endpoint** or **Copy** to clipboard
+
+For Slowfeed authentication, the extension automatically reads your `slowfeed_session` cookie (sign into Slowfeed once in Safari) and passes it in `X-Session-Id`, or you can paste a Session ID under **Endpoints & Auth**.
+
 ## iOS: per-site permission (important)
 
 Safari grants extension access **per host**, and these sites use different hosts
 on mobile vs. desktop — most notably YouTube is `www.youtube.com` on desktop but
 `m.youtube.com` on iPhone. Allowing the extension on the desktop host does **not**
-cover the mobile host. If a site isn't being blocked on iOS, open it in Safari,
+cover the mobile host. If a site isn't being blocked or cookie sync says permission is missing on iOS, open the site in Safari,
 tap the **page-settings (ᴀA / extensions) button → Slowfeed Blocker → Allow** (or
-set "Always Allow"), for each of: `m.youtube.com`, `www.youtube.com`,
-`reddit.com`, `bsky.app`. The path-based blocking is host-independent once the
+set "Always Allow"), for: `m.youtube.com`, `www.youtube.com`,
+`reddit.com`, `bsky.app`, `www.goodreads.com`, `slowfeed-production.up.railway.app`, and `books.tailddd30a.ts.net`. The path-based blocking is host-independent once the
 extension is permitted on that host.

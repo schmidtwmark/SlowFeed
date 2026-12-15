@@ -1,9 +1,24 @@
 {
   "manifest_version": 3,
   "name": "Slowfeed Blocker",
-  "version": "1.0",
-  "description": "Blocks the infinite-feed surfaces of Reddit, Bluesky, and YouTube so you read your Slowfeed digest instead of doomscrolling.",
-  "permissions": ["storage"],
+  "version": "1.1",
+  "description": "Blocks infinite-feed surfaces of Reddit, Bluesky, and YouTube, and syncs browser cookies/sessions to Slowfeed and ShelfSync.",
+  "permissions": [
+    "storage",
+    "cookies",
+    "activeTab",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "*://*.reddit.com/*",
+    "*://*.youtube.com/*",
+    "*://*.goodreads.com/*",
+    "*://*.up.railway.app/*",
+    "*://*.ts.net/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_title": "Slowfeed Blocker"
