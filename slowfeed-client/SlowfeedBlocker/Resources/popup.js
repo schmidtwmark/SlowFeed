@@ -78,7 +78,7 @@
   var copyCookiesBtn = document.getElementById("copyCookiesBtn");
   var grSecondaryRow = document.getElementById("grSecondaryRow");
   var grOpenShelfBtn = document.getElementById("grOpenShelfBtn");
-  var grCookieOnlyBtn = document.getElementById("grCookieOnlyBtn");
+  var grPushPageBtn = document.getElementById("grPushPageBtn");
   var statusBox = document.getElementById("statusBox");
   var slowfeedUrlInput = document.getElementById("slowfeedUrl");
   var slowfeedSessionInput = document.getElementById("slowfeedSession");
@@ -130,8 +130,7 @@
     grSecondaryRow.classList.toggle("hidden", target !== "goodreads_shelfsync");
 
     if (target === "goodreads_shelfsync") {
-      var onGr = activeTab && activeTab.url && /goodreads\.com/i.test(activeTab.url);
-      syncBtn.textContent = onGr ? "Sync Shelf + Cookies" : "Send Goodreads Cookies";
+      syncBtn.textContent = "Send Goodreads Cookies";
     } else if (target === "youtube_slowfeed") {
       syncBtn.textContent = "Send YouTube Cookies";
     } else if (target === "reddit_slowfeed") {
@@ -259,19 +258,25 @@
     );
   }
 
-  // Captures the ALREADY-RENDERED DOM of the active goodreads.com tab directly
-  // without issuing XHR fetch() requests (which Goodreads AWS WAF answers with HTTP 202).
-  function captureGoodreadsTabDom() {
+  // Captures the ALREADY-RENDERED DOM strictly from a Goodreads /review/list shelf tab
+  // (never from the Goodreads home/friends feed). Used only if the user explicitly clicks
+  // "Push Open Shelf" as a fallback when Goodreads AWS WAF blocks server-side fetching.
+  function captureGoodreadsShelfDom() {
     var href = String(window.location.href || "");
+    var path = String(window.location.pathname || "");
     if (href.indexOf("/user/sign_in") !== -1 || href.indexOf("/ap/signin") !== -1) {
       return { error: "Sign into goodreads.com in Safari first, then open your Want-To-Read shelf." };
+    }
+    if (path.indexOf("/review/list") !== 0) {
+      return {
+        error: "You are not on your Goodreads Want-To-Read shelf (current page: " + (path || "/") + "). Tap 'Open My Shelf (100/page)' first so friends' home-feed books aren't imported."
+      };
     }
     var tableRows = document.querySelectorAll("tr.bookalike").length;
     var bookLinks = document.querySelectorAll('a[href*="/book/show/"]').length;
     if (tableRows === 0 && bookLinks === 0) {
       return {
-        notShelf: true,
-        error: "No Goodreads books found on this page. Tap 'Open Full Shelf (100/page)' below, wait for it to load, then tap Sync again."
+        error: "No books found on this shelf page yet. Wait for it to finish loading, then try again."
       };
     }
     return {
@@ -292,7 +297,7 @@
     try {
       if (activeTab && activeTab.id && api.tabs && typeof api.tabs.update === "function") {
         await callExt(api.tabs, "update", { url: shelfUrl });
-        setStatus("ok", "Opening full Goodreads shelf (100/page). Once loaded, tap Sync Shelf + Cookies.");
+        setStatus("ok", "Opening your Goodreads shelf (100/page). Once loaded, tap 'Push Open Shelf' if needed.");
       } else if (api.tabs && typeof api.tabs.create === "function") {
         await callExt(api.tabs, "create", { url: shelfUrl });
       }
@@ -301,17 +306,19 @@
     }
   }
 
-  async function sendGoodreadsToShelfSync(settings, cookieOnly) {
+  async function sendGoodreadsToShelfSync(settings, pushOpenShelf) {
     var extracted = await extractCookiesForDomain("goodreads.com", "https://www.goodreads.com/");
-    var onGoodreadsTab = Boolean(activeTab && activeTab.id && activeTab.url && /goodreads\.com/i.test(activeTab.url));
 
-    // Preferred path when on goodreads.com: read the already-rendered tab DOM directly
-    // (zero XHR fetch() calls -> zero AWS WAF HTTP 202 errors!).
-    if (!cookieOnly && onGoodreadsTab && api.scripting && typeof api.scripting.executeScript === "function") {
+    // Optional explicit fallback: push rendered /review/list shelf HTML directly from Safari
+    if (pushOpenShelf) {
+      var onGoodreadsTab = Boolean(activeTab && activeTab.id && activeTab.url && /goodreads\.com/i.test(activeTab.url));
+      if (!onGoodreadsTab || !api.scripting || typeof api.scripting.executeScript !== "function") {
+        throw new Error("Open your Goodreads Want-To-Read shelf (/review/list) in Safari first (tap 'Open My Shelf (100/page)').");
+      }
       setStatus("warn", "Reading rendered Goodreads shelf from Safari tab…");
       var results = await callExt(api.scripting, "executeScript", {
         target: { tabId: activeTab.id },
-        func: captureGoodreadsTabDom,
+        func: captureGoodreadsShelfDom,
       });
       var captured = results && results[0] ? results[0].result : null;
       if (!captured) {
@@ -342,7 +349,7 @@
         var totalHint = pushData.total_shelf_count ? " of ~" + pushData.total_shelf_count : "";
         setStatus(
           "ok",
-          "Merged " + total + " books" + totalHint + cookieNote + " into ShelfSync (older books kept)! Tap 'Open Full Shelf (100/page)' to sync the full shelf at once."
+          "Merged " + total + " books" + totalHint + cookieNote + " into ShelfSync (older books kept)!"
         );
       } else {
         setStatus("ok", "Synced " + total + " Goodreads books" + cookieNote + " to ShelfSync! Refreshing Libby & prices.");
@@ -350,10 +357,11 @@
       return;
     }
 
-    // Cookie-only path (when not on a Goodreads tab or user chose Cookie Only)
+    // Primary path: send ONLY Goodreads cookies to ShelfSync so ShelfSync fetches your Want-To-Read shelf
     if (!extracted.header) {
       throw new Error("No Goodreads cookies found. Open goodreads.com in Safari, sign in, and allow this extension.");
     }
+    setStatus("warn", "Sending " + extracted.count + " Goodreads cookies to ShelfSync…");
     var resp = await fetch(settings.shelfsyncUrl + "/api/settings/goodreads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -371,11 +379,11 @@
     if (data.waf_warning) {
       setStatus(
         "warn",
-        "Saved " + extracted.count + " Goodreads cookies, but Goodreads served an AWS WAF check to ShelfSync. Open goodreads.com and tap 'Sync Shelf + Cookies' to push your books directly!"
+        "Saved " + extracted.count + " Goodreads cookies, but Goodreads served an AWS WAF challenge (HTTP 202) to ShelfSync's server. Tap 'Open My Shelf (100/page)' then 'Push Open Shelf' to sync your shelf directly from Safari."
       );
     } else {
       var who = (data.connection && data.connection.user_name) ? " (" + data.connection.user_name + ")" : "";
-      setStatus("ok", "Sent " + extracted.count + " Goodreads cookies to ShelfSync" + who + "! Syncing now.");
+      setStatus("ok", "Sent " + extracted.count + " Goodreads cookies to ShelfSync" + who + "! Syncing your Want-To-Read shelf now.");
     }
   }
 
@@ -408,19 +416,19 @@
     setStatus("ok", "Sent " + extracted.count + " cookies for " + domain + " to custom endpoint.");
   }
 
-  async function runSync(cookieOnly) {
+  async function runSync(pushOpenShelf) {
     clearStatus();
     var settings = getSettingsFromInputs();
     // Auto-persist edited endpoints
     callExt(api.storage.local, "set", settings).catch(function () {});
 
     syncBtn.disabled = true;
-    grCookieOnlyBtn.disabled = true;
+    grPushPageBtn.disabled = true;
     copyCookiesBtn.disabled = true;
     try {
       var target = targetSelect.value;
       if (target === "goodreads_shelfsync") {
-        await sendGoodreadsToShelfSync(settings, Boolean(cookieOnly));
+        await sendGoodreadsToShelfSync(settings, Boolean(pushOpenShelf));
       } else if (target === "youtube_slowfeed") {
         await sendToSlowfeed("youtube_cookies", "youtube.com", "https://www.youtube.com/", settings);
       } else if (target === "reddit_slowfeed") {
@@ -432,7 +440,7 @@
       setStatus("err", err && err.message ? err.message : String(err));
     } finally {
       syncBtn.disabled = false;
-      grCookieOnlyBtn.disabled = false;
+      grPushPageBtn.disabled = false;
       copyCookiesBtn.disabled = false;
     }
   }
@@ -514,7 +522,7 @@
     });
     syncBtn.addEventListener("click", function () { runSync(false); });
     grOpenShelfBtn.addEventListener("click", openGoodreadsFullShelf);
-    grCookieOnlyBtn.addEventListener("click", function () { runSync(true); });
+    grPushPageBtn.addEventListener("click", function () { runSync(true); });
     copyCookiesBtn.addEventListener("click", copyCurrentTargetCookies);
     saveSettingsBtn.addEventListener("click", function () {
       var settings = getSettingsFromInputs();

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Slowfeed Blocker",
-  "version": "1.2",
+  "version": "1.3",
   "description": "Blocks infinite-feed surfaces of Reddit, Bluesky, and YouTube, and syncs browser cookies/sessions to Slowfeed and ShelfSync.",
   "permissions": [
     "storage",
