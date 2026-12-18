@@ -405,7 +405,10 @@ struct DigestDetailView: View {
                 // .navigationDestination. NavigationSplitView's detail
                 // pane doesn't supply one on its own.
                 NavigationStack {
-                    DigestView(digest: digest)
+                    DigestView(
+                        digest: digest,
+                        initialScrollState: DigestView.initialScrollState(for: digest, appState: appState)
+                    )
                         .id(digest.id)
                         // Cross-fade when the user picks a different
                         // source from the SourceTabBar so the swap

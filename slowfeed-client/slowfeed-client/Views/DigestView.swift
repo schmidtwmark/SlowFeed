@@ -51,6 +51,11 @@ struct CachedImage<Placeholder: View>: View {
     init(url: URL?, @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.url = url
         self.placeholder = placeholder
+        // Seed synchronously from the in-memory NSCache so returning to an
+        // already-viewed feed renders every cached image at its true aspect
+        // ratio on frame 0 instead of flashing a 4/3 placeholder and shifting
+        // scroll height after restore.
+        _image = State(initialValue: url.flatMap { ImageCache.shared.image(for: $0) })
     }
 
     var body: some View {
@@ -101,8 +106,16 @@ struct CachedImage<Placeholder: View>: View {
     }
 }
 
+enum DigestInitialScrollState: Equatable {
+    case top
+    case bottom
+    case offsetY(CGFloat)
+    case postId(String)
+}
+
 struct DigestView: View {
     let digest: Digest
+    let initialScrollState: DigestInitialScrollState
 
     @Environment(AppState.self) private var appState
     @Environment(\.openURL) private var openURL
@@ -112,27 +125,107 @@ struct DigestView: View {
     @State private var viewerIndex: Int = 0
     @State private var showViewer = false
     @State private var debugJSON: String?
-    private static let bottomSentinelId = "__digest_bottom_sentinel__"
 
     private struct ScrollMetrics: Equatable {
         let progress: Double
         let isAtBottom: Bool
         let isScrollable: Bool
-        let minY: CGFloat
+        let distanceFromBottom: CGFloat
+        let offsetFromTop: CGFloat
     }
 
-    @State private var scrolledPostId: String?
-    /// Gates scroll-position writes until the initial restore pass completes,
-    /// so SwiftUI's initial y = 0 layout frame never clobbers saved state.
-    @State private var hasRestoredScroll = false
+    @State private var scrollPosition: ScrollPosition
+    /// Remains true while a finished digest is being held flush at the bottom
+    /// on open (including through any lazy row / image layout growth) until
+    /// the user actually interacts with the scroll view or keyboard nav.
+    @State private var pinnedToBottom: Bool
+    /// False until the user drags/scrolls or navigates via keyboard/buttons,
+    /// preventing initial layout callbacks from clobbering saved state.
+    @State private var hasUserInteracted = false
     /// Tracks whether the viewport is currently sitting at the bottom edge so
-    /// top-anchored `scrolledPostId` updates don't overwrite the saved bottom
-    /// state while the user is at the end of a feed.
-    @State private var isCurrentlyAtBottom = false
+    /// top-anchored `viewID` updates don't overwrite the saved bottom state.
+    @State private var isCurrentlyAtBottom: Bool
     /// Identifier-only navigation target for the RSS reader. Holding the
     /// post ID (not the class) keeps Hashable conformance trivial and
     /// avoids re-pushing on view re-evaluation.
     @State private var readerPostId: String?
+
+    init(digest: Digest, initialScrollState: DigestInitialScrollState = .top) {
+        self.digest = digest
+        self.initialScrollState = initialScrollState
+        switch initialScrollState {
+        case .top:
+            _scrollPosition = State(initialValue: ScrollPosition(idType: String.self))
+            _pinnedToBottom = State(initialValue: false)
+            _isCurrentlyAtBottom = State(initialValue: false)
+        case .bottom:
+            _scrollPosition = State(initialValue: ScrollPosition(idType: String.self, edge: .bottom))
+            _pinnedToBottom = State(initialValue: true)
+            _isCurrentlyAtBottom = State(initialValue: true)
+        case .offsetY(let y):
+            _scrollPosition = State(initialValue: ScrollPosition(idType: String.self, y: y))
+            _pinnedToBottom = State(initialValue: false)
+            _isCurrentlyAtBottom = State(initialValue: false)
+        case .postId(let id):
+            _scrollPosition = State(initialValue: ScrollPosition(id: id, anchor: .top))
+            _pinnedToBottom = State(initialValue: false)
+            _isCurrentlyAtBottom = State(initialValue: false)
+        }
+    }
+
+    /// Compute the initial scroll target synchronously before `DigestView`
+    /// mounts so `ScrollPosition` and `.defaultScrollAnchor` take effect on
+    /// frame 0 with zero jump from the top.
+    static func initialScrollState(for digest: Digest, appState: AppState) -> DigestInitialScrollState {
+        let ids = orderedPostIds(for: digest)
+        guard !ids.isEmpty else { return .top }
+
+        if let pending = appState.pendingScrollPostId, ids.contains(pending) {
+            return .postId(pending)
+        }
+        if appState.shouldRestoreToBottom(for: digest, lastPostId: ids.last) {
+            return .bottom
+        }
+        if let savedY = appState.savedScrollOffsetY(for: digest), savedY > 1 {
+            return .offsetY(savedY)
+        }
+        if let savedPostId = resolvePostId(appState.savedScrollPostId(for: digest), in: ids) {
+            return .postId(savedPostId)
+        }
+        return .top
+    }
+
+    private static func orderedPostIds(for digest: Digest) -> [String] {
+        guard let posts = digest.posts else { return [] }
+        if digest.source == .bluesky || digest.source == .mastodon {
+            var seen = Set<String>()
+            return posts
+                .flatMap { flattenThread($0) }
+                .map(\.post.postId)
+                .filter { seen.insert($0).inserted }
+        } else if digest.source == .reddit || digest.source == .discord {
+            return GroupedPostsView.orderedGroups(posts: posts, source: digest.source)
+                .flatMap(\.posts)
+                .map(\.postId)
+        } else {
+            return posts.map(\.postId)
+        }
+    }
+
+    private static func resolvePostId(_ raw: String?, in ids: [String]) -> String? {
+        guard let raw else { return nil }
+        if ids.contains(raw) { return raw }
+        if let idx = raw.lastIndex(of: "_"),
+           raw[raw.index(after: idx)...].allSatisfy(\.isNumber) {
+            let stripped = String(raw[..<idx])
+            if ids.contains(stripped) { return stripped }
+        }
+        return nil
+    }
+
+    private var scrolledPostId: String? {
+        scrollPosition.viewID(type: String.self)
+    }
 
     /// Whether this source carries threaded replies (Bluesky + Mastodon).
     private var isThreadedSource: Bool {
@@ -195,151 +288,168 @@ struct DigestView: View {
 
     var body: some View {
         ZStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        DigestHeader(digest: digest)
-                            .padding()
-                            .contextMenu {
-                                Button {
-                                    debugJSON = prettyJSON(digest)
-                                } label: {
-                                    Label("Show Raw JSON", systemImage: "curlybraces")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    DigestHeader(digest: digest)
+                        .padding()
+                        .contextMenu {
+                            Button {
+                                debugJSON = prettyJSON(digest)
+                            } label: {
+                                Label("Show Raw JSON", systemImage: "curlybraces")
+                            }
+                        }
+
+                    Divider()
+
+                    if let posts = digest.posts, !posts.isEmpty {
+                        // .scrollTargetLayout() lets .scrollPosition($scrollPosition)
+                        // on the ScrollView read the topmost visible post's ID
+                        // into `scrollPosition.viewID(type: String.self)` as
+                        // the user scrolls.
+                        //
+                        // LazyVStack, not VStack: lazy rows materialize near
+                        // the viewport and avoid re-diffing the entire tree on
+                        // image loads / scroll boundaries.
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if digest.source == .bluesky || digest.source == .mastodon {
+                                // Threaded rendering: flattened post tree
+                                // with depth indicators. Mastodon uses the
+                                // same shape since `buildThreadTree` on
+                                // the server produces `replies` chains.
+                                BlueskyThreadedView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
+                            } else if digest.source == .rss {
+                                // RSS items are already in reverse-chron
+                                // order from the server. Flat list, no
+                                // grouping by feed (every post's header
+                                // chip already shows the feed title).
+                                ForEach(posts) { post in
+                                    PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer, onOpenReader: openRSSReader)
+                                        .id(post.postId)
+                                    Divider()
+                                }
+                            } else if digest.source == .reddit || digest.source == .discord {
+                                GroupedPostsView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
+                            } else {
+                                ForEach(posts) { post in
+                                    PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
+                                        .id(post.postId)
+                                    Divider()
                                 }
                             }
+                        }
+                        .scrollTargetLayout()
+                    } else {
+                        ContentUnavailableView(
+                            "No Posts",
+                            systemImage: "doc.text",
+                            description: Text("This digest has no posts.")
+                        )
+                        .padding(.top, 40)
+                    }
+                }
+            }
+            .defaultScrollAnchor(initialScrollState == .bottom ? .bottom : .top, for: .initialOffset)
+            .scrollPosition($scrollPosition, anchor: .top)
+            .scrollIndicators(.hidden)
+            .onScrollPhaseChange { _, newPhase in
+                if newPhase == .tracking || newPhase == .interacting {
+                    hasUserInteracted = true
+                    pinnedToBottom = false
+                }
+            }
+            // Track how far through the digest the user has scrolled using
+            // contentInsets-aware ScrollGeometry (so bottom safe-area insets
+            // from SourceTabBar + TabBar don't trigger "at bottom" ~140pt early).
+            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+                let h = geo.contentSize.height
+                let minOffsetY = -geo.contentInsets.top
+                let maxOffsetY = max(minOffsetY, h + geo.contentInsets.bottom - geo.containerSize.height)
+                let scrollableHeight = maxOffsetY - minOffsetY
+                guard h > 1, scrollableHeight > 8 else {
+                    return ScrollMetrics(progress: 1.0, isAtBottom: false, isScrollable: false, distanceFromBottom: 0, offsetFromTop: 0)
+                }
+                let offsetFromTop = max(0, geo.contentOffset.y - minOffsetY)
+                let visibleHeight = max(0, geo.containerSize.height - geo.contentInsets.top - geo.contentInsets.bottom)
+                let fraction = min(max((offsetFromTop + visibleHeight) / h, 0), 1)
+                let distanceFromBottom = maxOffsetY - geo.contentOffset.y
+                let atBottom = distanceFromBottom <= 24
+                return ScrollMetrics(
+                    progress: fraction,
+                    isAtBottom: atBottom,
+                    isScrollable: true,
+                    distanceFromBottom: distanceFromBottom,
+                    offsetFromTop: offsetFromTop
+                )
+            } action: { oldMetrics, metrics in
+                appState.recordReadProgress(digestId: digest.id, progress: metrics.progress)
+                guard metrics.isScrollable else { return }
 
-                        Divider()
-
-                        if let posts = digest.posts, !posts.isEmpty {
-                            // .scrollTargetLayout() lets .scrollPosition(id:)
-                            // on the ScrollView read the topmost visible
-                            // post's ID into `scrolledPostId` as the user
-                            // scrolls. Without it the binding is set-only
-                            // and the down-arrow falls back to the stale
-                            // `focusedPostId`, scrolling all the way back
-                            // to the top. (MAR-71)
-                            //
-                            // LazyVStack, not VStack: a plain VStack builds
-                            // and lays out EVERY post/reply/image up front,
-                            // so on big threads each image that finishes
-                            // loading mid-scroll re-layouts the entire stack
-                            // and every scrolledPostId boundary re-diffs the
-                            // whole tree — the dominant remaining source of
-                            // scroll hitching. Lazy rows materialize near the
-                            // viewport; .scrollPosition(id:) still restores /
-                            // navigates fine via .scrollTargetLayout().
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                if digest.source == .bluesky || digest.source == .mastodon {
-                                    // Threaded rendering: flattened post tree
-                                    // with depth indicators. Mastodon uses the
-                                    // same shape since `buildThreadTree` on
-                                    // the server produces `replies` chains.
-                                    BlueskyThreadedView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
-                                } else if digest.source == .rss {
-                                    // RSS items are already in reverse-chron
-                                    // order from the server. Flat list, no
-                                    // grouping by feed (every post's header
-                                    // chip already shows the feed title).
-                                    ForEach(posts) { post in
-                                        PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer, onOpenReader: openRSSReader)
-                                            .id(post.postId)
-                                        Divider()
-                                    }
-                                } else if digest.source == .reddit || digest.source == .discord {
-                                    GroupedPostsView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
-                                } else {
-                                    ForEach(posts) { post in
-                                        PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
-                                            .id(post.postId)
-                                        Divider()
-                                    }
-                                }
-                            }
-                            .scrollTargetLayout()
-
-                            // Concrete sentinel outside .scrollTargetLayout() so
-                            // ScrollViewProxy can snap flush to the very bottom
-                            // without polluting `$scrolledPostId`.
-                            Color.clear
-                                .frame(height: 1)
-                                .id(Self.bottomSentinelId)
-                        } else {
-                            ContentUnavailableView(
-                                "No Posts",
-                                systemImage: "doc.text",
-                                description: Text("This digest has no posts.")
-                            )
-                            .padding(.top, 40)
+                // While restoring a finished digest to the bottom, keep it
+                // flush against the bottom edge even if uncached images or
+                // lazy rows expand contentSize.height after mount.
+                if pinnedToBottom && !hasUserInteracted && !scrollPosition.isPositionedByUser {
+                    if metrics.distanceFromBottom > 2 {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            scrollPosition.scrollTo(edge: .bottom)
                         }
                     }
+                    return
                 }
-                .scrollPosition(id: $scrolledPostId, anchor: .top)
-                .scrollIndicators(.hidden)
-                // Track how far through the digest the user has scrolled.
-                // visibleRect.maxY / contentSize.height is the fraction of
-                // content above the bottom of the viewport: ~viewport/content
-                // at the top, 1.0 at the bottom, and >= 1.0 (clamped) when
-                // the whole digest fits on screen (so short digests count as
-                // fully read on open). Feeds the partial-read indicator and
-                // remembers whether the user finished at the bottom.
-                .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
-                    let h = geo.contentSize.height
-                    let vh = geo.visibleRect.height
-                    guard h > 1 else {
-                        return ScrollMetrics(progress: 1.0, isAtBottom: false, isScrollable: false, minY: 0)
+
+                guard hasUserInteracted || scrollPosition.isPositionedByUser else { return }
+                let wasAtBottom = isCurrentlyAtBottom
+                if metrics.isAtBottom {
+                    isCurrentlyAtBottom = true
+                    if !wasAtBottom {
+                        appState.recordAtBottom(digestId: digest.id, atBottom: true, lastPostId: allPostIds.last)
                     }
-                    let fraction = min(max(geo.visibleRect.maxY / h, 0), 1)
-                    let isScrollable = h > vh + 8
-                    let atBottom = isScrollable && (geo.visibleRect.maxY >= h - 24)
-                    return ScrollMetrics(progress: fraction, isAtBottom: atBottom, isScrollable: isScrollable, minY: geo.visibleRect.minY)
-                } action: { oldMetrics, metrics in
-                    appState.recordReadProgress(digestId: digest.id, progress: metrics.progress)
-                    guard hasRestoredScroll, metrics.isScrollable else { return }
-                    let wasAtBottom = isCurrentlyAtBottom
-                    if metrics.isAtBottom {
-                        isCurrentlyAtBottom = true
-                        if !wasAtBottom {
-                            appState.recordAtBottom(digestId: digest.id, atBottom: true, lastPostId: allPostIds.last)
-                        }
-                    } else if wasAtBottom && metrics.minY < oldMetrics.minY - 4 {
-                        // Only leave the "at bottom" state when the viewport actually
-                        // scrolled upward — async image loads growing contentSize.height
-                        // shouldn't clear it.
-                        isCurrentlyAtBottom = false
-                        appState.recordAtBottom(digestId: digest.id, atBottom: false)
-                        if let current = scrolledPostId {
-                            appState.saveScrollPosition(digestId: digest.id, postId: current)
-                        }
+                } else if wasAtBottom && metrics.offsetFromTop < oldMetrics.offsetFromTop - 4 {
+                    // Only leave the "at bottom" state when the viewport actually
+                    // scrolled upward — async image loads growing contentSize.height
+                    // shouldn't clear it.
+                    isCurrentlyAtBottom = false
+                    appState.recordAtBottom(digestId: digest.id, atBottom: false)
+                    appState.recordScrollOffset(digestId: digest.id, y: metrics.offsetFromTop)
+                    if let current = scrolledPostId {
+                        appState.saveScrollPosition(digestId: digest.id, postId: current)
                     }
+                } else if !isCurrentlyAtBottom {
+                    appState.recordScrollOffset(digestId: digest.id, y: metrics.offsetFromTop)
                 }
-                .onChange(of: appState.focusedPostId) { _, newId in
-                    guard let newId, appState.keyboardFocusPane == .posts else { return }
-                    if isCurrentlyAtBottom && newId != allPostIds.last {
-                        isCurrentlyAtBottom = false
-                        appState.recordAtBottom(digestId: digest.id, atBottom: false)
-                    }
-                    // Drive the scroll through the .scrollPosition binding
-                    // so both the displayed scroll position AND
-                    // `scrolledPostId` (which navigation uses as its
-                    // cursor) update in sync. Going through proxy.scrollTo
-                    // moved the view but left scrolledPostId stale, so
-                    // subsequent next-button taps tried to advance from
-                    // "behind" the post we'd just navigated to and
-                    // appeared to do nothing.
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        scrolledPostId = newId
-                    }
-                    appState.saveScrollPosition(digestId: digest.id, postId: newId)
+            }
+            .onChange(of: appState.focusedPostId) { _, newId in
+                guard let newId, appState.keyboardFocusPane == .posts else { return }
+                hasUserInteracted = true
+                pinnedToBottom = false
+                if isCurrentlyAtBottom && newId != allPostIds.last {
+                    isCurrentlyAtBottom = false
+                    appState.recordAtBottom(digestId: digest.id, atBottom: false)
                 }
-                .task(id: digest.id) {
-                    await restoreScrollPosition(using: proxy)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    scrollPosition.scrollTo(id: newId, anchor: .top)
                 }
-                // Posts load asynchronously after navigation — when arriving
-                // from a search tap, .task(id:) can run while digest.posts is
-                // still nil, so allPostIds is empty and the pending target
-                // silently never matched. Re-check when posts land.
-                .onChange(of: digest.posts?.count ?? 0) { _, _ in
-                    _ = consumePendingScrollTarget()
+                appState.saveScrollPosition(digestId: digest.id, postId: newId)
+            }
+            .onAppear {
+                appState.focusedPostId = nil
+                if consumePendingScrollTarget() {
+                    pinnedToBottom = false
+                    isCurrentlyAtBottom = false
+                    appState.recordAtBottom(digestId: digest.id, atBottom: false)
+                }
+            }
+            // Posts load asynchronously after navigation — when arriving
+            // from a search tap, onAppear can run while digest.posts is
+            // still nil, so allPostIds is empty and the pending target
+            // silently never matched. Re-check when posts land.
+            .onChange(of: digest.posts?.count ?? 0) { _, _ in
+                if consumePendingScrollTarget() {
+                    pinnedToBottom = false
+                    isCurrentlyAtBottom = false
+                    appState.recordAtBottom(digestId: digest.id, atBottom: false)
                 }
             }
             .allowsHitTesting(!showViewer)
@@ -692,107 +802,32 @@ struct DigestView: View {
         }
     }
 
-    /// Resolve a saved post ID against `allPostIds`. Older Bluesky/Mastodon
-    /// saves recorded `FlatThreadItem.id` (`"<postId>_<depth>"`), so strip a
-    /// trailing `_<digits>` suffix if the raw string isn't found directly.
-    private func resolvedPostId(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        if allPostIds.contains(raw) { return raw }
-        if let idx = raw.lastIndex(of: "_"),
-           raw[raw.index(after: idx)...].allSatisfy(\.isNumber) {
-            let stripped = String(raw[..<idx])
-            if allPostIds.contains(stripped) { return stripped }
-        }
-        return nil
-    }
-
-    /// Restore scroll position when this digest opens:
-    /// 1. Pending search deep-link always wins.
-    /// 2. Finished feeds (left at the bottom) snap cleanly to the bottom edge.
-    /// 3. In-progress feeds return to the last visible post.
-    /// Animations are disabled so the restore doesn't inherit `DigestDetailView`'s
-    /// cross-fade transition, and `hasRestoredScroll` stays false during the
-    /// restore so initial y = 0 layout callbacks can't clobber saved state.
-    private func restoreScrollPosition(using proxy: ScrollViewProxy) async {
-        hasRestoredScroll = false
-        isCurrentlyAtBottom = false
-        appState.focusedPostId = nil
-
-        if consumePendingScrollTarget() {
-            appState.recordAtBottom(digestId: digest.id, atBottom: false)
-            hasRestoredScroll = true
-            return
-        }
-
-        let ids = allPostIds
-        guard !ids.isEmpty else {
-            hasRestoredScroll = true
-            return
-        }
-
-        let disableAnim = { (work: () -> Void) in
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t, work)
-        }
-
-        if appState.shouldRestoreToBottom(for: digest, lastPostId: ids.last) {
-            isCurrentlyAtBottom = true
-            disableAnim {
-                proxy.scrollTo(Self.bottomSentinelId, anchor: .bottom)
-            }
-            // LazyVStack estimates heights until the bottom rows materialize;
-            // re-snap once after initial layout settles so the viewport lands
-            // flush at the bottom even on long threads with media.
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
-            disableAnim {
-                proxy.scrollTo(Self.bottomSentinelId, anchor: .bottom)
-            }
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
-            hasRestoredScroll = true
-            return
-        }
-
-        if let savedPostId = resolvedPostId(appState.savedScrollPostId(for: digest)) {
-            disableAnim {
-                scrolledPostId = savedPostId
-                proxy.scrollTo(savedPostId, anchor: .top)
-            }
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
-        }
-
-        hasRestoredScroll = true
-    }
-
     /// Consume `appState.pendingScrollPostId` (a search-result deep-link)
     /// if it targets a post in THIS digest. Returns true when consumed.
-    /// Callable from multiple triggers (appear, digest switch, posts
-    /// finished loading) because the target can only match once the
-    /// async post load has landed.
+    /// Callable from multiple triggers (appear, posts finished loading)
+    /// because the target can only match once the async post load has landed.
     private func consumePendingScrollTarget() -> Bool {
         guard let target = appState.pendingScrollPostId, allPostIds.contains(target) else {
             return false
         }
-        scrolledPostId = target
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            scrollPosition.scrollTo(id: target, anchor: .top)
+        }
         appState.focusedPostId = target
         appState.pendingScrollPostId = nil
         return true
     }
 
-    /// Persist the topmost visible post for scroll restore.
+    /// Persist the topmost visible post for cross-launch scroll restore.
     /// Does NOT touch `appState.focusedPostId` — updating focus mid-scroll
-    /// triggers the `.onChange(of: focusedPostId) { scrolledPostId = ... }`
-    /// handler, which yanks the scroll view mid-gesture and feels broken.
-    /// Navigation actions (next button, keyboard) read `scrolledPostId`
-    /// directly to find the user's current position.
+    /// triggers the `.onChange(of: focusedPostId)` handler, which yanks the
+    /// scroll view mid-gesture and feels broken.
     private func handleScrollChange(_ newId: String?) {
-        guard hasRestoredScroll, !isCurrentlyAtBottom, let newId else { return }
-        // newId comes straight from the .scrollPosition(id:) binding, so it's
-        // always a real post id — no need to re-flatten the thread to validate
-        // it on every scroll boundary. saveScrollPosition is debounced.
+        guard (hasUserInteracted || scrollPosition.isPositionedByUser),
+              !isCurrentlyAtBottom,
+              let newId else { return }
         appState.saveScrollPosition(digestId: digest.id, postId: newId)
     }
 }

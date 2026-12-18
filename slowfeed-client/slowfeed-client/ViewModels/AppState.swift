@@ -271,6 +271,7 @@ final class AppState {
             liveReadProgress = [:]
             lastSavedReadProgress = [:]
             liveScrollPostId = [:]
+            liveScrollOffsetY = [:]
             liveAtBottom = [:]
         }
     }
@@ -504,6 +505,9 @@ final class AppState {
     /// away and back (or refreshing, which clears `digestCache`) restores
     /// immediately instead of reading a stale `digest.lastReadPostId`.
     @ObservationIgnored private var liveScrollPostId: [String: String] = [:]
+    /// Exact scroll offset from top (`contentOffset.y + contentInsets.top`)
+    /// per digest for pixel-accurate mid-feed restores within the session.
+    @ObservationIgnored private var liveScrollOffsetY: [String: CGFloat] = [:]
     /// Whether the user last left each digest scrolled to the bottom.
     @ObservationIgnored private var liveAtBottom: [String: Bool] = [:]
 
@@ -519,13 +523,21 @@ final class AppState {
         }
     }
 
+    /// Record exact in-session scroll offset from the top of the digest.
+    func recordScrollOffset(digestId: String, y: CGFloat) {
+        liveScrollOffsetY[digestId] = max(0, y)
+    }
+
     /// Track whether the user is currently at the bottom of a digest. When
     /// reaching the bottom, also persist `lastPostId` so reopening the digest
     /// after an app restart restores to the bottom too.
     func recordAtBottom(digestId: String, atBottom: Bool, lastPostId: String? = nil) {
         liveAtBottom[digestId] = atBottom
-        if atBottom, let lastPostId {
-            saveScrollPosition(digestId: digestId, postId: lastPostId)
+        if atBottom {
+            liveScrollOffsetY.removeValue(forKey: digestId)
+            if let lastPostId {
+                saveScrollPosition(digestId: digestId, postId: lastPostId)
+            }
         }
     }
 
@@ -533,6 +545,11 @@ final class AppState {
     /// over the cached server snapshot).
     func savedScrollPostId(for digest: Digest) -> String? {
         liveScrollPostId[digest.id] ?? digest.lastReadPostId
+    }
+
+    /// Exact saved in-session scroll offset from the top, when not at bottom.
+    func savedScrollOffsetY(for digest: Digest) -> CGFloat? {
+        liveScrollOffsetY[digest.id]
     }
 
     /// True when `digest` should reopen at the very bottom:
