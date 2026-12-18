@@ -268,6 +268,10 @@ final class AppState {
             sources = []
             config = nil
             digestCache = [:]
+            liveReadProgress = [:]
+            lastSavedReadProgress = [:]
+            liveScrollPostId = [:]
+            liveAtBottom = [:]
         }
     }
 
@@ -496,14 +500,62 @@ final class AppState {
 
     // MARK: - Scroll Position
 
-    /// Debounced save of scroll position to server (keyed per digest)
+    /// Most recent scrolled post ID per digest kept in memory so switching
+    /// away and back (or refreshing, which clears `digestCache`) restores
+    /// immediately instead of reading a stale `digest.lastReadPostId`.
+    @ObservationIgnored private var liveScrollPostId: [String: String] = [:]
+    /// Whether the user last left each digest scrolled to the bottom.
+    @ObservationIgnored private var liveAtBottom: [String: Bool] = [:]
+
+    /// Debounced save of scroll position to server (keyed per digest), plus
+    /// immediate in-memory tracking so revisiting a cached digest stays put.
     func saveScrollPosition(digestId: String, postId: String) {
+        liveScrollPostId[digestId] = postId
         scrollPositionTasks[digestId]?.cancel()
         scrollPositionTasks[digestId] = Task {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
             try? await apiClient.updateScrollPosition(digestId: digestId, postId: postId)
         }
+    }
+
+    /// Track whether the user is currently at the bottom of a digest. When
+    /// reaching the bottom, also persist `lastPostId` so reopening the digest
+    /// after an app restart restores to the bottom too.
+    func recordAtBottom(digestId: String, atBottom: Bool, lastPostId: String? = nil) {
+        liveAtBottom[digestId] = atBottom
+        if atBottom, let lastPostId {
+            saveScrollPosition(digestId: digestId, postId: lastPostId)
+        }
+    }
+
+    /// Best known saved scroll target for `digest` (live session state wins
+    /// over the cached server snapshot).
+    func savedScrollPostId(for digest: Digest) -> String? {
+        liveScrollPostId[digest.id] ?? digest.lastReadPostId
+    }
+
+    /// True when `digest` should reopen at the very bottom:
+    /// - In-session: the user left it at the bottom.
+    /// - Cross-session (no live state yet): the digest is already fully read
+    ///   and either has no saved post or was saved at the final post.
+    func shouldRestoreToBottom(for digest: Digest, lastPostId: String?) -> Bool {
+        if let atBottom = liveAtBottom[digest.id] {
+            return atBottom
+        }
+        let summaryIsRead = digests.first(where: { $0.id == digest.id })?.isRead ?? false
+        guard digest.isRead || summaryIsRead else { return false }
+        guard let saved = digest.lastReadPostId else { return true }
+        if let lastPostId {
+            if saved == lastPostId { return true }
+            // Match legacy Bluesky/Mastodon `<postId>_<depth>` values.
+            if let idx = saved.lastIndex(of: "_"),
+               saved[saved.index(after: idx)...].allSatisfy(\.isNumber),
+               String(saved[..<idx]) == lastPostId {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Navigation

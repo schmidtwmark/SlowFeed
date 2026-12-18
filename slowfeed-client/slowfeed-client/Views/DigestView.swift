@@ -112,7 +112,23 @@ struct DigestView: View {
     @State private var viewerIndex: Int = 0
     @State private var showViewer = false
     @State private var debugJSON: String?
+    private static let bottomSentinelId = "__digest_bottom_sentinel__"
+
+    private struct ScrollMetrics: Equatable {
+        let progress: Double
+        let isAtBottom: Bool
+        let isScrollable: Bool
+        let minY: CGFloat
+    }
+
     @State private var scrolledPostId: String?
+    /// Gates scroll-position writes until the initial restore pass completes,
+    /// so SwiftUI's initial y = 0 layout frame never clobbers saved state.
+    @State private var hasRestoredScroll = false
+    /// Tracks whether the viewport is currently sitting at the bottom edge so
+    /// top-anchored `scrolledPostId` updates don't overwrite the saved bottom
+    /// state while the user is at the end of a feed.
+    @State private var isCurrentlyAtBottom = false
     /// Identifier-only navigation target for the RSS reader. Holding the
     /// post ID (not the class) keeps Hashable conformance trivial and
     /// avoids re-pushing on view re-evaluation.
@@ -240,6 +256,13 @@ struct DigestView: View {
                                 }
                             }
                             .scrollTargetLayout()
+
+                            // Concrete sentinel outside .scrollTargetLayout() so
+                            // ScrollViewProxy can snap flush to the very bottom
+                            // without polluting `$scrolledPostId`.
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.bottomSentinelId)
                         } else {
                             ContentUnavailableView(
                                 "No Posts",
@@ -257,16 +280,44 @@ struct DigestView: View {
                 // content above the bottom of the viewport: ~viewport/content
                 // at the top, 1.0 at the bottom, and >= 1.0 (clamped) when
                 // the whole digest fits on screen (so short digests count as
-                // fully read on open). Feeds the partial-read indicator.
-                .onScrollGeometryChange(for: Double.self) { geo in
+                // fully read on open). Feeds the partial-read indicator and
+                // remembers whether the user finished at the bottom.
+                .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                     let h = geo.contentSize.height
-                    guard h > 1 else { return 1.0 }
-                    return min(max(geo.visibleRect.maxY / h, 0), 1)
-                } action: { _, fraction in
-                    appState.recordReadProgress(digestId: digest.id, progress: fraction)
+                    let vh = geo.visibleRect.height
+                    guard h > 1 else {
+                        return ScrollMetrics(progress: 1.0, isAtBottom: false, isScrollable: false, minY: 0)
+                    }
+                    let fraction = min(max(geo.visibleRect.maxY / h, 0), 1)
+                    let isScrollable = h > vh + 8
+                    let atBottom = isScrollable && (geo.visibleRect.maxY >= h - 24)
+                    return ScrollMetrics(progress: fraction, isAtBottom: atBottom, isScrollable: isScrollable, minY: geo.visibleRect.minY)
+                } action: { oldMetrics, metrics in
+                    appState.recordReadProgress(digestId: digest.id, progress: metrics.progress)
+                    guard hasRestoredScroll, metrics.isScrollable else { return }
+                    let wasAtBottom = isCurrentlyAtBottom
+                    if metrics.isAtBottom {
+                        isCurrentlyAtBottom = true
+                        if !wasAtBottom {
+                            appState.recordAtBottom(digestId: digest.id, atBottom: true, lastPostId: allPostIds.last)
+                        }
+                    } else if wasAtBottom && metrics.minY < oldMetrics.minY - 4 {
+                        // Only leave the "at bottom" state when the viewport actually
+                        // scrolled upward — async image loads growing contentSize.height
+                        // shouldn't clear it.
+                        isCurrentlyAtBottom = false
+                        appState.recordAtBottom(digestId: digest.id, atBottom: false)
+                        if let current = scrolledPostId {
+                            appState.saveScrollPosition(digestId: digest.id, postId: current)
+                        }
+                    }
                 }
                 .onChange(of: appState.focusedPostId) { _, newId in
                     guard let newId, appState.keyboardFocusPane == .posts else { return }
+                    if isCurrentlyAtBottom && newId != allPostIds.last {
+                        isCurrentlyAtBottom = false
+                        appState.recordAtBottom(digestId: digest.id, atBottom: false)
+                    }
                     // Drive the scroll through the .scrollPosition binding
                     // so both the displayed scroll position AND
                     // `scrolledPostId` (which navigation uses as its
@@ -280,20 +331,13 @@ struct DigestView: View {
                     }
                     appState.saveScrollPosition(digestId: digest.id, postId: newId)
                 }
-                .onAppear {
-                    // Search-result deep-link wins over the saved scroll
-                    // position when both are set — the user just tapped
-                    // a specific post and that's where they want to land.
-                    if !consumePendingScrollTarget(),
-                       let savedPostId = digest.lastReadPostId, allPostIds.contains(savedPostId) {
-                        scrolledPostId = savedPostId
-                    }
+                .task(id: digest.id) {
+                    await restoreScrollPosition(using: proxy)
                 }
                 // Posts load asynchronously after navigation — when arriving
-                // from a search tap, onAppear/onChange(digest.id) run while
-                // digest.posts is still nil, so allPostIds is empty and the
-                // pending target silently never matched (tapping a search
-                // result appeared to do nothing). Re-check when posts land.
+                // from a search tap, .task(id:) can run while digest.posts is
+                // still nil, so allPostIds is empty and the pending target
+                // silently never matched. Re-check when posts land.
                 .onChange(of: digest.posts?.count ?? 0) { _, _ in
                     _ = consumePendingScrollTarget()
                 }
@@ -389,18 +433,7 @@ struct DigestView: View {
         }
         #endif
         .onAppear { isFocused = true }
-        .onChange(of: digest.id) {
-            appState.focusedPostId = nil
-            // Search-result deep-link wins over the saved scroll
-            // position; otherwise fall back to the last-read post.
-            // (consumePendingScrollTarget re-runs when posts finish
-            // loading, since they're usually still nil here.)
-            if !consumePendingScrollTarget(),
-               let savedPostId = digest.lastReadPostId, allPostIds.contains(savedPostId) {
-                appState.focusedPostId = savedPostId
-            }
-        }
-        // Sync scroll position → focused post when user scrolls with mouse
+        // Sync scroll position → saved position when user scrolls
         .onChange(of: scrolledPostId) { _, newId in
             handleScrollChange(newId)
         }
@@ -659,6 +692,81 @@ struct DigestView: View {
         }
     }
 
+    /// Resolve a saved post ID against `allPostIds`. Older Bluesky/Mastodon
+    /// saves recorded `FlatThreadItem.id` (`"<postId>_<depth>"`), so strip a
+    /// trailing `_<digits>` suffix if the raw string isn't found directly.
+    private func resolvedPostId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        if allPostIds.contains(raw) { return raw }
+        if let idx = raw.lastIndex(of: "_"),
+           raw[raw.index(after: idx)...].allSatisfy(\.isNumber) {
+            let stripped = String(raw[..<idx])
+            if allPostIds.contains(stripped) { return stripped }
+        }
+        return nil
+    }
+
+    /// Restore scroll position when this digest opens:
+    /// 1. Pending search deep-link always wins.
+    /// 2. Finished feeds (left at the bottom) snap cleanly to the bottom edge.
+    /// 3. In-progress feeds return to the last visible post.
+    /// Animations are disabled so the restore doesn't inherit `DigestDetailView`'s
+    /// cross-fade transition, and `hasRestoredScroll` stays false during the
+    /// restore so initial y = 0 layout callbacks can't clobber saved state.
+    private func restoreScrollPosition(using proxy: ScrollViewProxy) async {
+        hasRestoredScroll = false
+        isCurrentlyAtBottom = false
+        appState.focusedPostId = nil
+
+        if consumePendingScrollTarget() {
+            appState.recordAtBottom(digestId: digest.id, atBottom: false)
+            hasRestoredScroll = true
+            return
+        }
+
+        let ids = allPostIds
+        guard !ids.isEmpty else {
+            hasRestoredScroll = true
+            return
+        }
+
+        let disableAnim = { (work: () -> Void) in
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t, work)
+        }
+
+        if appState.shouldRestoreToBottom(for: digest, lastPostId: ids.last) {
+            isCurrentlyAtBottom = true
+            disableAnim {
+                proxy.scrollTo(Self.bottomSentinelId, anchor: .bottom)
+            }
+            // LazyVStack estimates heights until the bottom rows materialize;
+            // re-snap once after initial layout settles so the viewport lands
+            // flush at the bottom even on long threads with media.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            disableAnim {
+                proxy.scrollTo(Self.bottomSentinelId, anchor: .bottom)
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            hasRestoredScroll = true
+            return
+        }
+
+        if let savedPostId = resolvedPostId(appState.savedScrollPostId(for: digest)) {
+            disableAnim {
+                scrolledPostId = savedPostId
+                proxy.scrollTo(savedPostId, anchor: .top)
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+        }
+
+        hasRestoredScroll = true
+    }
+
     /// Consume `appState.pendingScrollPostId` (a search-result deep-link)
     /// if it targets a post in THIS digest. Returns true when consumed.
     /// Callable from multiple triggers (appear, digest switch, posts
@@ -674,14 +782,14 @@ struct DigestView: View {
         return true
     }
 
-    /// Persist the topmost visible post for cross-launch scroll restore.
+    /// Persist the topmost visible post for scroll restore.
     /// Does NOT touch `appState.focusedPostId` — updating focus mid-scroll
-    /// triggers the `.onChange(of: focusedPostId) { proxy.scrollTo(...) }`
+    /// triggers the `.onChange(of: focusedPostId) { scrolledPostId = ... }`
     /// handler, which yanks the scroll view mid-gesture and feels broken.
     /// Navigation actions (next button, keyboard) read `scrolledPostId`
     /// directly to find the user's current position.
     private func handleScrollChange(_ newId: String?) {
-        guard appState.keyboardFocusPane == .posts, let newId else { return }
+        guard hasRestoredScroll, !isCurrentlyAtBottom, let newId else { return }
         // newId comes straight from the .scrollPosition(id:) binding, so it's
         // always a real post id — no need to re-flatten the thread to validate
         // it on every scroll boundary. saveScrollPosition is debounced.
@@ -852,7 +960,9 @@ private struct FlatThreadItem: Identifiable {
     let post: DigestPost
     let depth: Int
     let isThreadRoot: Bool  // true for top-level posts (depth 0)
-    var id: String { "\(post.postId)_\(depth)" }
+    /// Matches `post.postId` so `.scrollPosition(id:)` emits the same IDs that
+    /// `allPostIds`, `topLevelPostIds`, and `lastReadPostId` expect.
+    var id: String { post.postId }
 }
 
 /// Flattens a post tree into an ordered list with depth markers.
@@ -887,7 +997,9 @@ struct BlueskyThreadedView: View {
         // ForEach, so the whole tree was re-flattened for every row: O(n^2)
         // flatten work per render, a real scroll-stutter source on long
         // threads.
-        let flat = posts.flatMap { flattenThread($0) }
+        let rawFlat = posts.flatMap { flattenThread($0) }
+        var seenIds = Set<String>()
+        let flat = rawFlat.filter { seenIds.insert($0.post.postId).inserted }
         self.items = flat
         self.firstPostId = flat.first?.post.postId
         self.source = source
@@ -898,12 +1010,14 @@ struct BlueskyThreadedView: View {
 
     var body: some View {
         ForEach(items) { item in
-            if item.isThreadRoot && item.post.postId != firstPostId {
-                Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                if item.isThreadRoot && item.post.postId != firstPostId {
+                    Divider()
+                }
+                BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
+                    .equatable()
             }
-            BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
-                .equatable()
-                .id(item.post.postId)
+            .id(item.post.postId)
         }
         Divider()
     }
@@ -928,6 +1042,7 @@ private struct BlueskyFlatPostRow: View, Equatable {
 
     static func == (lhs: BlueskyFlatPostRow, rhs: BlueskyFlatPostRow) -> Bool {
         lhs.item.id == rhs.item.id
+            && lhs.item.depth == rhs.item.depth
             && lhs.source == rhs.source
             && lhs.digestId == rhs.digestId
     }
