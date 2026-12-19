@@ -356,11 +356,9 @@ struct SourceSettingsView: View {
                     discordSettings
                 case .mastodon:
                     mastodonSettings
-                case .rss:
+                case .rss, .link:
                     // RSS uses its own dedicated `RSSSettingsView` (feed list,
-                    // OPML import) and is reached via a different navigation
-                    // link in the main settings menu — this case is never
-                    // hit, but Swift requires it for exhaustiveness.
+                    // OPML import) and `link` is for manually saved URLs.
                     EmptyView()
                 }
 
@@ -639,9 +637,9 @@ struct SourceSettingsView: View {
             mastodonInstanceURL = config.mastodonInstanceURL
             appPassword = config.mastodonAccessToken == "••••••••" ? "" : config.mastodonAccessToken
             topN = config.mastodonTopN
-        case .rss:
+        case .rss, .link:
             // Handled by RSSSettingsView — `SourceSettingsView` is never
-            // instantiated for .rss.
+            // instantiated for .rss or .link.
             break
         }
     }
@@ -686,7 +684,7 @@ struct SourceSettingsView: View {
             if !appPassword.isEmpty {
                 updates["mastodon_access_token"] = appPassword
             }
-        case .rss:
+        case .rss, .link:
             // Handled by RSSSettingsView.
             break
         }
@@ -1212,7 +1210,7 @@ struct ScheduleEditorView: View {
                 }
 
                 Section("Sources") {
-                    ForEach(SourceType.allCases) { source in
+                    ForEach(SourceType.pollableSources) { source in
                         Toggle(source.displayName, isOn: Binding(
                             get: { selectedSources.contains(source) },
                             set: { isOn in

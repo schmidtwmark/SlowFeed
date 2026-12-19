@@ -247,3 +247,112 @@ export async function fetchInstagramPreview(url: string): Promise<InstagramPrevi
   }
   return preview ?? undefined;
 }
+
+export interface LinkMetadata {
+  finalUrl: string;
+  title?: string;
+  description?: string;
+  imageUrl?: string;
+  siteName: string;
+  author?: string;
+}
+
+function cleanHostname(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return url;
+  }
+}
+
+function resolveRelativeUrl(candidate: string | undefined, base: string): string | undefined {
+  if (!candidate) return undefined;
+  const trimmed = candidate.trim();
+  if (!trimmed) return undefined;
+  try {
+    const resolved = new URL(trimmed, base);
+    if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+      return resolved.toString();
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return undefined;
+}
+
+function extractTitleTag(html: string): string | undefined {
+  const m = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  if (!m || !m[1]) return undefined;
+  const decoded = decodeHTMLEntities(m[1]).replace(/\s+/g, ' ').trim();
+  return decoded || undefined;
+}
+
+/**
+ * Best-effort page metadata fetch for an arbitrary user-saved link.
+ * Reads Open Graph / Twitter Card / HTML <title> tags with a short timeout
+ * and falls back cleanly to the hostname if the site blocks bots or times out.
+ */
+export async function fetchLinkMetadata(url: string): Promise<LinkMetadata> {
+  const fallbackSite = cleanHostname(url);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+
+    const finalUrl = res.url || url;
+    const siteFallback = cleanHostname(finalUrl);
+    const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+
+    if (!res.ok || (!contentType.includes('text/html') && !contentType.includes('application/xhtml+xml'))) {
+      await res.body?.cancel();
+      return { finalUrl, siteName: siteFallback };
+    }
+
+    // Read at most ~256 KB so huge pages don't stall saving; <head> is at the top.
+    let html = '';
+    if (res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+      let bytesRead = 0;
+      const maxBytes = 262_144;
+      while (bytesRead < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytesRead += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (/<\/head>/i.test(html)) break;
+      }
+      html += decoder.decode();
+      await reader.cancel().catch(() => {});
+    } else {
+      html = await res.text();
+    }
+
+    const tags = extractMetaTags(html);
+    const title = (tags.get('og:title') || tags.get('twitter:title') || extractTitleTag(html))?.trim() || undefined;
+    const description = (tags.get('og:description') || tags.get('twitter:description') || tags.get('description'))?.trim() || undefined;
+    const imageUrl = resolveRelativeUrl(
+      tags.get('og:image') || tags.get('og:image:secure_url') || tags.get('twitter:image') || tags.get('twitter:image:src'),
+      finalUrl
+    );
+    const siteName = tags.get('og:site_name')?.trim() || siteFallback;
+    const rawAuthor = (tags.get('author') || tags.get('article:author'))?.trim();
+    const author = rawAuthor && !/^https?:\/\//i.test(rawAuthor) ? rawAuthor : undefined;
+
+    return { finalUrl, title, description, imageUrl, siteName, author };
+  } catch (err) {
+    logger.debug(`Link metadata fetch failed for ${url}: ${(err as Error).message}`);
+    return { finalUrl: url, siteName: fallbackSite };
+  } finally {
+    clearTimeout(timeout);
+  }
+}

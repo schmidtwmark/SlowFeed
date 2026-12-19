@@ -84,6 +84,7 @@ private struct SourceTabBarItem: View {
         case .discord: return "message.fill"
         case .mastodon: return "at"
         case .rss: return "dot.radiowaves.left.and.right"
+        case .link: return "link"
         }
     }
 }

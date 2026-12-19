@@ -102,6 +102,8 @@ function getSourcePollFn(source: SourceType): () => Promise<DigestPost[]> {
       return pollMastodon;
     case 'rss':
       return pollRSS;
+    case 'link':
+      return async () => [];
   }
 }
 

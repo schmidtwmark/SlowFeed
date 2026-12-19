@@ -9,7 +9,7 @@ import { pollReddit } from '../sources/reddit.js';
 import { pollYouTube, getYouTubeCookieWarning } from '../sources/youtube.js';
 import { logger, getLogs, clearLogs } from '../logger.js';
 import { getDigestItems, getDigestById, markDigestAsRead, markDigestAsUnread, updateScrollPosition, updateReadProgress, getDigestPosts, stripHtml, capThreadDepth } from '../digest.js';
-import { savePost, unsavePost, getSavedPosts, getSavedPostIds } from '../saved-posts.js';
+import { savePost, saveLink, unsavePost, getSavedPosts, getSavedPostIds } from '../saved-posts.js';
 import { listFeeds, addFeed, deleteFeed, updateFeed, parseOPML, addFeedsBulk, resolveFeed, looksLikeFeedURL, provisionalTitle } from '../feeds.js';
 import type { ScheduleInput, SourceType, DigestPost } from '../types/index.js';
 import {
@@ -1317,6 +1317,26 @@ export function createApiRouter(): Router {
     } catch (err) {
       logger.error('Error saving post:', err);
       res.status(500).json({ error: 'Failed to save post' });
+    }
+  });
+
+  // Save an external URL (from the Share Sheet or Paste Link toolbar action).
+  // Fetches page metadata server-side and stores it in saved_posts as source 'link'.
+  router.post('/api/saved-posts/link', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
+      if (!rawUrl) {
+        res.status(400).json({ error: 'url is required' });
+        return;
+      }
+      const result = await saveLink(rawUrl, rawTitle);
+      res.json({ success: true, alreadySaved: result.alreadySaved, post: result.post });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to save link';
+      const status = message === 'Invalid URL' || message.startsWith('Only http') ? 400 : 500;
+      logger.error(`Error saving link: ${message}`);
+      res.status(status).json({ error: message });
     }
   });
 

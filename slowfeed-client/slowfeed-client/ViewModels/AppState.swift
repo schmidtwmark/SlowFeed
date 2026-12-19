@@ -45,6 +45,7 @@ final class AppState {
     var serverURL: String = "" {
         didSet {
             UserDefaults.standard.set(serverURL, forKey: "serverURL")
+            SharedCredentials.serverURL = serverURL.isEmpty ? nil : serverURL
         }
     }
 
@@ -56,6 +57,7 @@ final class AppState {
             } else {
                 UserDefaults.standard.removeObject(forKey: "sessionId")
             }
+            SharedCredentials.sessionId = sessionId
         }
     }
 
@@ -176,6 +178,14 @@ final class AppState {
 
         if let sessionId {
             apiClient.setSession(sessionId)
+        }
+        // Sync existing UserDefaults credentials into the shared Keychain so
+        // the Share Extension works immediately without forcing a re-login.
+        if !serverURL.isEmpty {
+            SharedCredentials.serverURL = serverURL
+        }
+        if let sessionId, !sessionId.isEmpty {
+            SharedCredentials.sessionId = sessionId
         }
 
         setupServices()
@@ -769,6 +779,48 @@ final class AppState {
             logger.error("Failed to load saved posts: \(error.localizedDescription)")
             await MainActor.run { self.error = error.localizedDescription }
         }
+    }
+
+    func saveLink(url rawInput: String, title: String? = nil) async throws -> APIClient.SaveLinkResponse {
+        let normalized = Self.normalizeLinkInput(rawInput)
+        guard let normalized else {
+            throw APIError.serverError("Please enter a valid http or https link.")
+        }
+        let response = try await apiClient.saveLink(url: normalized, title: title)
+        await MainActor.run {
+            savedPostIds.insert(response.post.postId)
+        }
+        await loadSavedPosts()
+        return response
+    }
+
+    /// Normalize a pasted link (extracts the first URL if pasted alongside
+    /// surrounding text, and adds `https://` if the scheme was omitted).
+    static func normalizeLinkInput(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // If the clipboard had text + URL (e.g. from Messages), extract the first link.
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = detector.firstMatch(in: trimmed, range: range),
+               let url = match.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                return url.absoluteString
+            }
+        }
+
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let comps = URLComponents(string: candidate),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host,
+              host.contains("."),
+              let url = comps.url else {
+            return nil
+        }
+        return url.absoluteString
     }
 
     func toggleSavePost(_ post: DigestPost, source: SourceType, digestId: String?) async {

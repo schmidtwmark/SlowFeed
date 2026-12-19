@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct SavedPostsView: View {
     @Environment(AppState.self) private var appState
@@ -7,6 +12,7 @@ struct SavedPostsView: View {
     @State private var viewerIndex: Int = 0
     @State private var showViewer = false
     @State private var readerPost: DigestPost?
+    @State private var showAddLinkSheet = false
 
     private func openImageViewer(images: [PostMedia], index: Int) {
         viewerImages = images
@@ -39,7 +45,7 @@ struct SavedPostsView: View {
                         ContentUnavailableView(
                             "No Saved Posts",
                             systemImage: "bookmark",
-                            description: Text("Long-press or right-click a post and choose \"Save for Later\" to save it here.")
+                            description: Text("Long-press or right-click a post to save it, use the Share Sheet from another app, or tap the link button above to paste a URL.")
                         )
                         .padding(.top, 40)
                     } else {
@@ -76,6 +82,9 @@ struct SavedPostsView: View {
                         }
                     }
                 }
+            }
+            .refreshable {
+                await appState.loadSavedPosts()
             }
             .allowsHitTesting(!showViewer && readerPost == nil)
 
@@ -116,6 +125,19 @@ struct SavedPostsView: View {
             }
         }
         #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showAddLinkSheet = true
+                } label: {
+                    Label("Save Link", systemImage: "link.badge.plus")
+                }
+                .help("Paste a link to save")
+            }
+        }
+        .sheet(isPresented: $showAddLinkSheet) {
+            SaveLinkSheet()
+        }
         .task {
             await appState.loadSavedPosts()
         }
@@ -137,5 +159,142 @@ struct SavedPostsView: View {
 
     private var totalCount: Int {
         appState.savedPostGroups.reduce(0) { $0 + $1.posts.count }
+    }
+}
+
+// MARK: - Save Link Sheet
+
+private struct SaveLinkSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var urlText = ""
+    @State private var titleText = ""
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @FocusState private var urlFocused: Bool
+
+    private var canSubmit: Bool {
+        !isSaving && AppState.normalizeLinkInput(urlText) != nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 8) {
+                        TextField("https://example.com/article", text: $urlText)
+                            #if os(iOS)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                            .focused($urlFocused)
+                            .onSubmit {
+                                if canSubmit { submit() }
+                            }
+
+                        #if os(iOS)
+                        PasteButton(payloadType: String.self) { strings in
+                            if let pasted = strings.first {
+                                applyPastedText(pasted)
+                            }
+                        }
+                        .labelStyle(.iconOnly)
+                        #else
+                        Button {
+                            if let pasted = NSPasteboard.general.string(forType: .string) {
+                                applyPastedText(pasted)
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                        }
+                        .help("Paste from clipboard")
+                        #endif
+                    }
+
+                    TextField("Title (optional — fetched automatically)", text: $titleText)
+                        .onSubmit {
+                            if canSubmit { submit() }
+                        }
+                } header: {
+                    Text("Link")
+                } footer: {
+                    Text("Slowfeed fetches the page title, summary, and preview image automatically.")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Save Link")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("Save") { submit() }
+                            .disabled(!canSubmit)
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 220)
+        #else
+        .presentationDetents([.medium])
+        #endif
+        .onAppear {
+            #if os(macOS)
+            if urlText.isEmpty,
+               let pasted = NSPasteboard.general.string(forType: .string),
+               let normalized = AppState.normalizeLinkInput(pasted) {
+                urlText = normalized
+            }
+            #endif
+            urlFocused = true
+        }
+    }
+
+    private func applyPastedText(_ pasted: String) {
+        errorMessage = nil
+        if let normalized = AppState.normalizeLinkInput(pasted) {
+            urlText = normalized
+        } else {
+            urlText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private func submit() {
+        guard !isSaving else { return }
+        isSaving = true
+        errorMessage = nil
+        let link = urlText
+        let title = titleText
+        Task {
+            do {
+                _ = try await appState.saveLink(url: link, title: title)
+                await MainActor.run {
+                    isSaving = false
+                    dismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    isSaving = false
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 }

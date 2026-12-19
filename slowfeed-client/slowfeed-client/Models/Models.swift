@@ -9,6 +9,10 @@ enum SourceType: String, Codable, CaseIterable, Identifiable {
     case discord
     case mastodon
     case rss
+    case link
+
+    /// Sources that can be scheduled, polled, or filtered in digest search.
+    static let pollableSources: [SourceType] = [.reddit, .bluesky, .youtube, .discord, .mastodon, .rss]
 
     var id: String { rawValue }
 
@@ -20,6 +24,7 @@ enum SourceType: String, Codable, CaseIterable, Identifiable {
         case .discord: return "Discord"
         case .mastodon: return "Mastodon"
         case .rss: return "RSS"
+        case .link: return "Link"
         }
     }
 
@@ -31,6 +36,7 @@ enum SourceType: String, Codable, CaseIterable, Identifiable {
         case .discord: return "message"
         case .mastodon: return "at"
         case .rss: return "dot.radiowaves.left.and.right"
+        case .link: return "link"
         }
     }
 
@@ -42,6 +48,7 @@ enum SourceType: String, Codable, CaseIterable, Identifiable {
         case .discord: return "#5865F2"
         case .mastodon: return "#6364FF"
         case .rss: return "#FFA500"
+        case .link: return "#14B8A6"
         }
     }
 }

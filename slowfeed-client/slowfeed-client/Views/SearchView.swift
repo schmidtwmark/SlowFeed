@@ -40,7 +40,7 @@ struct SearchView: View {
                         SourceFilterPill(title: "All", isActive: sourceFilter == nil) {
                             sourceFilter = nil
                         }
-                        ForEach(SourceType.allCases) { source in
+                        ForEach(SourceType.pollableSources) { source in
                             SourceFilterPill(
                                 title: source.displayName,
                                 systemImage: sourceIcon(for: source),
@@ -252,6 +252,7 @@ struct SearchView: View {
         case .discord: return "message.fill"
         case .mastodon: return "at"
         case .rss: return "dot.radiowaves.left.and.right"
+        case .link: return "link"
         }
     }
 }
@@ -330,6 +331,7 @@ private struct SearchResultRow: View {
         case .discord: return "message.fill"
         case .mastodon: return "at"
         case .rss: return "dot.radiowaves.left.and.right"
+        case .link: return "link"
         }
     }
 
@@ -341,6 +343,7 @@ private struct SearchResultRow: View {
         case .discord: return .purple
         case .mastodon: return .indigo
         case .rss: return .yellow
+        case .link: return .teal
         }
     }
 }

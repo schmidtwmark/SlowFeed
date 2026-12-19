@@ -380,6 +380,17 @@ final class APIClient {
         let post: DigestPost
     }
 
+    struct SaveLinkBody: Encodable {
+        let url: String
+        let title: String?
+    }
+
+    struct SaveLinkResponse: Decodable {
+        let success: Bool
+        let alreadySaved: Bool?
+        let post: DigestPost
+    }
+
     func savePost(_ post: DigestPost, source: SourceType, digestId: String?) async throws {
         let body = try encoder.encode(SavePostBody(
             postId: post.postId,
@@ -388,6 +399,15 @@ final class APIClient {
             post: post
         ))
         try await requestVoid("/api/saved-posts", method: "POST", body: body)
+    }
+
+    func saveLink(url: String, title: String? = nil) async throws -> SaveLinkResponse {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = try encoder.encode(SaveLinkBody(
+            url: url,
+            title: trimmedTitle?.isEmpty == false ? trimmedTitle : nil
+        ))
+        return try await request("/api/saved-posts/link", method: "POST", body: body)
     }
 
     func unsavePost(postId: String) async throws {

@@ -378,6 +378,7 @@ struct DigestRow: View {
         case .discord: return "message.fill"
         case .mastodon: return "at"
         case .rss: return "dot.radiowaves.left.and.right"
+        case .link: return "link"
         }
     }
 
@@ -389,6 +390,7 @@ struct DigestRow: View {
         case .discord: return .purple
         case .mastodon: return .indigo
         case .rss: return .yellow
+        case .link: return .teal
         }
     }
 }

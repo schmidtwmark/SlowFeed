@@ -1,5 +1,5 @@
 // Source types
-export type SourceType = 'reddit' | 'bluesky' | 'youtube' | 'discord' | 'mastodon' | 'rss';
+export type SourceType = 'reddit' | 'bluesky' | 'youtube' | 'discord' | 'mastodon' | 'rss' | 'link';
 
 // Schedule types
 export interface PollSchedule {

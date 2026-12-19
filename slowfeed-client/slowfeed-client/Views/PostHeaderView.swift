@@ -126,7 +126,7 @@ struct PostHeaderView: View {
                 return URL(string: "https://\(parts[1])/@\(parts[0])")
             }
             return nil
-        case .discord, .rss:
+        case .discord, .rss, .link:
             return nil
         }
     }
@@ -181,7 +181,7 @@ struct PostHeaderView: View {
         } else if let channelName = post.metadata?.channelName, !channelName.isEmpty {
             HeaderChip(text: "#\(channelName)", color: .purple)
         } else if let feedTitle = post.metadata?.feedTitle, !feedTitle.isEmpty {
-            HeaderChip(text: feedTitle, color: .orange)
+            HeaderChip(text: feedTitle, color: source == .link ? .teal : .orange)
         }
     }
 }

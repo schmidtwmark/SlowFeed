@@ -131,13 +131,14 @@ struct PostView: View {
                 openPostURL(url, forceExternal: false)
             })
 
-            // Title — Reddit, YouTube, RSS, and error digests all show titles.
+            // Title — Reddit, YouTube, RSS, saved links, and error digests all show titles.
             // Bluesky / Discord / Mastodon titles are server-synthesized and
             // just restate the author or content, so they stay hidden unless
             // this is a synthetic poll-error post.
             if !displayTitle.isEmpty,
                isErrorPost
                 || source == .rss
+                || source == .link
                 || ((source == .reddit || source == .youtube) && !titleIsDuplicate) {
                 HStack(spacing: 6) {
                     if isErrorPost {
@@ -160,9 +161,9 @@ struct PostView: View {
                 )
             }
 
-            // RSS header image (first <img> from the article HTML).
+            // RSS / saved-link header image (first <img> or og:image).
             // Sized per the user's rssImageStyle setting.
-            if source == .rss,
+            if (source == .rss || source == .link),
                let urlString = post.metadata?.headerImageURL,
                !urlString.isEmpty {
                 RSSHeaderImage(urlString: urlString, style: appState.rssImageStyle)

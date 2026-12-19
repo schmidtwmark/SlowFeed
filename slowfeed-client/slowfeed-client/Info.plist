@@ -6,6 +6,8 @@
 	<string>Slowfeed</string>
 	<key>CFBundleDisplayName</key>
 	<string>Slowfeed</string>
+	<key>AppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
