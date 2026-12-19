@@ -358,22 +358,20 @@ struct DigestView: View {
                     pinnedToBottom = false
                 }
             }
-            // Track how far through the digest the user has scrolled using
-            // contentInsets-aware ScrollGeometry (so bottom safe-area insets
-            // from SourceTabBar + TabBar don't trigger "at bottom" ~140pt early).
+            // Track how far through the digest the user has scrolled.
+            // In SwiftUI's ScrollGeometry, `visibleRect` is already in content
+            // coordinates with safe-area/contentInsets applied: `minY == 0` at
+            // the top and `maxY == contentSize.height` at the exact bottom.
             .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
                 let h = geo.contentSize.height
-                let minOffsetY = -geo.contentInsets.top
-                let maxOffsetY = max(minOffsetY, h + geo.contentInsets.bottom - geo.containerSize.height)
-                let scrollableHeight = maxOffsetY - minOffsetY
+                let scrollableHeight = h - geo.visibleRect.height
                 guard h > 1, scrollableHeight > 8 else {
                     return ScrollMetrics(progress: 1.0, isAtBottom: false, isScrollable: false, distanceFromBottom: 0, offsetFromTop: 0)
                 }
-                let offsetFromTop = max(0, geo.contentOffset.y - minOffsetY)
-                let visibleHeight = max(0, geo.containerSize.height - geo.contentInsets.top - geo.contentInsets.bottom)
-                let fraction = min(max((offsetFromTop + visibleHeight) / h, 0), 1)
-                let distanceFromBottom = maxOffsetY - geo.contentOffset.y
+                let offsetFromTop = max(0, geo.visibleRect.minY)
+                let distanceFromBottom = h - geo.visibleRect.maxY
                 let atBottom = distanceFromBottom <= 24
+                let fraction = distanceFromBottom <= 8 ? 1.0 : min(max(geo.visibleRect.maxY / h, 0), 1)
                 return ScrollMetrics(
                     progress: fraction,
                     isAtBottom: atBottom,
