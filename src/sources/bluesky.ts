@@ -79,10 +79,13 @@ interface GalleryEmbedView {
   }>;
 }
 
-function isGalleryEmbedView(embed: unknown): embed is GalleryEmbedView {
-  if (!embed || typeof embed !== 'object') return false;
+function asGalleryEmbedView(embed: unknown): GalleryEmbedView | null {
+  if (!embed || typeof embed !== 'object') return null;
   const e = embed as { $type?: unknown; items?: unknown };
-  return e.$type === 'app.bsky.embed.gallery#view' && Array.isArray(e.items);
+  if (e.$type === 'app.bsky.embed.gallery#view' && Array.isArray(e.items)) {
+    return e as GalleryEmbedView;
+  }
+  return null;
 }
 
 function extractGalleryFromEmbed(galleryView: GalleryEmbedView): PostMedia[] {
@@ -171,8 +174,9 @@ function extractMediaAndLinks(post: AppBskyFeedDefs.PostView): { media: PostMedi
     media.push(...extractImagesFromEmbed(embed));
   }
 
-  if (isGalleryEmbedView(embed)) {
-    media.push(...extractGalleryFromEmbed(embed));
+  const gallery = asGalleryEmbedView(embed);
+  if (gallery) {
+    media.push(...extractGalleryFromEmbed(gallery));
   }
 
   if (AppBskyEmbedVideo.isView(embed)) {
@@ -189,8 +193,9 @@ function extractMediaAndLinks(post: AppBskyFeedDefs.PostView): { media: PostMedi
     if (AppBskyEmbedImages.isView(mediaEmbed)) {
       media.push(...extractImagesFromEmbed(mediaEmbed));
     }
-    if (isGalleryEmbedView(mediaEmbed)) {
-      media.push(...extractGalleryFromEmbed(mediaEmbed));
+    const mediaGallery = asGalleryEmbedView(mediaEmbed);
+    if (mediaGallery) {
+      media.push(...extractGalleryFromEmbed(mediaGallery));
     }
     if (AppBskyEmbedVideo.isView(mediaEmbed)) {
       media.push(extractVideo(mediaEmbed));
