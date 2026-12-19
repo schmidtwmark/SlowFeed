@@ -63,6 +63,55 @@ function extractImagesFromEmbed(imageView: AppBskyEmbedImages.View): PostMedia[]
 }
 
 /**
+ * Shape of Bluesky's `app.bsky.embed.gallery#view` embed (multi-item carousels
+ * introduced after `@atproto/api@0.24`). Note items use `thumbnail` (not
+ * `thumb` like `app.bsky.embed.images#viewImage`).
+ */
+interface GalleryEmbedView {
+  $type: 'app.bsky.embed.gallery#view';
+  items: Array<{
+    $type?: string;
+    fullsize?: string;
+    thumbnail?: string;
+    thumb?: string;
+    playlist?: string;
+    alt?: string;
+  }>;
+}
+
+function isGalleryEmbedView(embed: unknown): embed is GalleryEmbedView {
+  if (!embed || typeof embed !== 'object') return false;
+  const e = embed as { $type?: unknown; items?: unknown };
+  return e.$type === 'app.bsky.embed.gallery#view' && Array.isArray(e.items);
+}
+
+function extractGalleryFromEmbed(galleryView: GalleryEmbedView): PostMedia[] {
+  const result: PostMedia[] = [];
+  for (const item of galleryView.items) {
+    if (item.playlist) {
+      result.push({
+        type: 'video',
+        url: item.playlist,
+        thumbnailUrl: item.thumbnail || item.thumb || undefined,
+        alt: item.alt || undefined,
+      });
+    } else {
+      const thumb = item.thumbnail || item.thumb;
+      const url = item.fullsize || thumb;
+      if (url) {
+        result.push({
+          type: 'image',
+          url,
+          thumbnailUrl: thumb,
+          alt: item.alt || undefined,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * Bluesky videos come as an HLS playlist plus a poster frame. AVPlayer plays
  * the .m3u8 natively, so no `downloadUrl` is set — as with Reddit HLS, Save
  * to Photos/Files needs a real file and there is no direct MP4 exposed here.
@@ -122,6 +171,10 @@ function extractMediaAndLinks(post: AppBskyFeedDefs.PostView): { media: PostMedi
     media.push(...extractImagesFromEmbed(embed));
   }
 
+  if (isGalleryEmbedView(embed)) {
+    media.push(...extractGalleryFromEmbed(embed));
+  }
+
   if (AppBskyEmbedVideo.isView(embed)) {
     media.push(extractVideo(embed));
   }
@@ -130,11 +183,14 @@ function extractMediaAndLinks(post: AppBskyFeedDefs.PostView): { media: PostMedi
     links.push(extractExternalLink(embed));
   }
 
-  // Record with media: extract the media part (images/video/links), quote part handled separately
+  // Record with media: extract the media part (images/gallery/video/links), quote part handled separately
   if (AppBskyEmbedRecordWithMedia.isView(embed)) {
     const mediaEmbed = embed.media;
     if (AppBskyEmbedImages.isView(mediaEmbed)) {
       media.push(...extractImagesFromEmbed(mediaEmbed));
+    }
+    if (isGalleryEmbedView(mediaEmbed)) {
+      media.push(...extractGalleryFromEmbed(mediaEmbed));
     }
     if (AppBskyEmbedVideo.isView(mediaEmbed)) {
       media.push(extractVideo(mediaEmbed));
