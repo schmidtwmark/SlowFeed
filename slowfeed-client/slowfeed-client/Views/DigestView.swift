@@ -317,7 +317,15 @@ struct DigestView: View {
                                 // with depth indicators. Mastodon uses the
                                 // same shape since `buildThreadTree` on
                                 // the server produces `replies` chains.
-                                BlueskyThreadedView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
+                                BlueskyThreadedView(
+                                    posts: posts,
+                                    source: digest.source,
+                                    digestId: digest.id,
+                                    imageNamespace: imageNamespace,
+                                    onSelectImage: openImageViewer,
+                                    collapsePreviouslySeen: true,
+                                    autoExpandPostId: appState.pendingScrollPostId ?? appState.focusedPostId
+                                )
                             } else if digest.source == .rss {
                                 // RSS items are already in reverse-chron
                                 // order from the server. Flat list, no
@@ -996,9 +1004,27 @@ private struct FlatThreadItem: Identifiable {
     let post: DigestPost
     let depth: Int
     let isThreadRoot: Bool  // true for top-level posts (depth 0)
+    /// True when this post already appeared in an earlier digest AND is
+    /// neither the thread root nor the direct parent of a new reply.
+    let isCollapsibleSeen: Bool
     /// Matches `post.postId` so `.scrollPosition(id:)` emits the same IDs that
     /// `allPostIds`, `topLevelPostIds`, and `lastReadPostId` expect.
     var id: String { post.postId }
+}
+
+/// A display element in a flattened thread list: either a single visible post
+/// or a contiguous run of previously-seen intermediate posts collapsed behind
+/// a tap-to-expand disclosure row.
+private enum ThreadDisplaySegment: Identifiable {
+    case post(FlatThreadItem)
+    case collapsedGroup(id: String, items: [FlatThreadItem], depth: Int)
+
+    var id: String {
+        switch self {
+        case .post(let item): return item.id
+        case .collapsedGroup(let id, _, _): return id
+        }
+    }
 }
 
 /// Flattens a post tree into an ordered list with depth markers.
@@ -1009,7 +1035,15 @@ private struct FlatThreadItem: Identifiable {
 /// so deep nesting doesn't run off-screen.
 private func flattenThread(_ post: DigestPost, depth: Int = 0, maxDepth: Int = 100, isRoot: Bool = true) -> [FlatThreadItem] {
     guard depth <= maxDepth else { return [] }
-    var items = [FlatThreadItem(post: post, depth: depth, isThreadRoot: isRoot)]
+    let hasDirectNewReply = (post.replies ?? []).contains { $0.metadata?.previouslySeen != true }
+    let isPreviouslySeen = post.metadata?.previouslySeen == true
+    let isCollapsibleSeen = isPreviouslySeen && !isRoot && !hasDirectNewReply
+    var items = [FlatThreadItem(
+        post: post,
+        depth: depth,
+        isThreadRoot: isRoot,
+        isCollapsibleSeen: isCollapsibleSeen
+    )]
     if let replies = post.replies {
         for reply in replies {
             items.append(contentsOf: flattenThread(reply, depth: depth + 1, maxDepth: maxDepth, isRoot: false))
@@ -1018,16 +1052,50 @@ private func flattenThread(_ post: DigestPost, depth: Int = 0, maxDepth: Int = 1
     return items
 }
 
+/// Group consecutive `isCollapsibleSeen` items into collapsed runs so a thread
+/// that gained new replies shows: root → [N earlier replies] → parent → new replies.
+private func buildThreadSegments(from items: [FlatThreadItem], collapsePreviouslySeen: Bool) -> [ThreadDisplaySegment] {
+    guard collapsePreviouslySeen else {
+        return items.map { .post($0) }
+    }
+    var segments: [ThreadDisplaySegment] = []
+    var run: [FlatThreadItem] = []
+
+    func flushRun() {
+        guard !run.isEmpty else { return }
+        segments.append(.collapsedGroup(id: run[0].id, items: run, depth: run[0].depth))
+        run.removeAll(keepingCapacity: true)
+    }
+
+    for item in items {
+        if item.isCollapsibleSeen {
+            run.append(item)
+        } else {
+            flushRun()
+            segments.append(.post(item))
+        }
+    }
+    flushRun()
+    return segments
+}
+
 struct BlueskyThreadedView: View {
-    private let items: [FlatThreadItem]
+    private let segments: [ThreadDisplaySegment]
     private let firstPostId: String?
     var source: SourceType = .bluesky
     var digestId: String?
     var imageNamespace: Namespace.ID?
     var onSelectImage: (([PostMedia], Int) -> Void)?
+    /// Optional target post ID (e.g. from search deep-link or keyboard focus).
+    /// Any collapsed group containing this post auto-expands so scroll/focus
+    /// can always land on it.
+    var autoExpandPostId: String?
+
+    @State private var expandedGroupIdsByDigest: [String: Set<String>] = [:]
 
     init(posts: [DigestPost], source: SourceType = .bluesky, digestId: String? = nil,
-         imageNamespace: Namespace.ID? = nil, onSelectImage: (([PostMedia], Int) -> Void)? = nil) {
+         imageNamespace: Namespace.ID? = nil, onSelectImage: (([PostMedia], Int) -> Void)? = nil,
+         collapsePreviouslySeen: Bool = false, autoExpandPostId: String? = nil) {
         // Flatten the thread once, here — not on every body evaluation. The
         // old code recomputed `flatItems` AND `flatItems.first` *inside* the
         // ForEach, so the whole tree was re-flattened for every row: O(n^2)
@@ -1036,26 +1104,111 @@ struct BlueskyThreadedView: View {
         let rawFlat = posts.flatMap { flattenThread($0) }
         var seenIds = Set<String>()
         let flat = rawFlat.filter { seenIds.insert($0.post.postId).inserted }
-        self.items = flat
+        self.segments = buildThreadSegments(from: flat, collapsePreviouslySeen: collapsePreviouslySeen)
         self.firstPostId = flat.first?.post.postId
         self.source = source
         self.digestId = digestId
         self.imageNamespace = imageNamespace
         self.onSelectImage = onSelectImage
+        self.autoExpandPostId = autoExpandPostId
     }
 
     var body: some View {
-        ForEach(items) { item in
-            VStack(alignment: .leading, spacing: 0) {
-                if item.isThreadRoot && item.post.postId != firstPostId {
-                    Divider()
+        let digestKey = digestId ?? ""
+        ForEach(segments) { segment in
+            switch segment {
+            case .post(let item):
+                VStack(alignment: .leading, spacing: 0) {
+                    if item.isThreadRoot && item.post.postId != firstPostId {
+                        Divider()
+                    }
+                    BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
+                        .equatable()
                 }
-                BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
-                    .equatable()
+                .id(item.post.postId)
+
+            case .collapsedGroup(let groupId, let groupItems, let depth):
+                let isAutoExpanded = autoExpandPostId != nil && groupItems.contains(where: { $0.id == autoExpandPostId })
+                let isExpanded = (expandedGroupIdsByDigest[digestKey]?.contains(groupId) == true) || isAutoExpanded
+                if isExpanded {
+                    ForEach(groupItems) { item in
+                        BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
+                            .equatable()
+                            .id(item.post.postId)
+                            .onAppear {
+                                if isAutoExpanded {
+                                    expandedGroupIdsByDigest[digestKey, default: []].insert(groupId)
+                                }
+                            }
+                    }
+                } else {
+                    CollapsedThreadGroupRow(items: groupItems, depth: depth) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandedGroupIdsByDigest[digestKey, default: []].insert(groupId)
+                        }
+                    }
+                    .id(groupId)
+                }
             }
-            .id(item.post.postId)
         }
         Divider()
+    }
+}
+
+/// Compact disclosure row replacing one or more previously-seen intermediate
+/// replies in a thread that gained new replies. Keeps the thread's vertical
+/// guide bars continuous and expands the hidden posts in place on tap.
+private struct CollapsedThreadGroupRow: View {
+    let items: [FlatThreadItem]
+    let depth: Int
+    let onExpand: () -> Void
+
+    private var summaryText: String {
+        if items.count == 1, let first = items.first {
+            let trimmedDisplayName = first.post.metadata?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let author = (trimmedDisplayName?.isEmpty == false ? trimmedDisplayName : nil) ?? first.post.author
+            if let author, !author.isEmpty {
+                return "1 earlier reply · \(author)"
+            }
+            return "1 earlier reply"
+        }
+        return "\(items.count) earlier replies"
+    }
+
+    var body: some View {
+        Button(action: onExpand) {
+            HStack(alignment: .center, spacing: 0) {
+                if depth > 0 {
+                    ForEach(0..<min(depth, 4), id: \.self) { _ in
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.3))
+                            .frame(width: 2)
+                            .padding(.horizontal, 8)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                    Text(summaryText)
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+                .padding(.vertical, 6)
+                .padding(.leading, 12)
+                Spacer(minLength: 8)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Show \(summaryText)")
     }
 }
 

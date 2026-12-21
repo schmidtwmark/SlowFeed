@@ -30,6 +30,35 @@ export async function isDuplicate(source: string, postId: string): Promise<boole
   return rows.length > 0;
 }
 
+/**
+ * Batch lookup against `seen_posts`. Returns the subset of `postIds` (for
+ * `source`) that have already appeared in a previous digest.
+ */
+export async function findSeenPostIds(source: string, postIds: string[]): Promise<Set<string>> {
+  const uniquePostIds = Array.from(new Set(postIds));
+  if (uniquePostIds.length === 0) return new Set();
+
+  const hashToPostId = new Map<string, string>();
+  const hashes: string[] = [];
+  for (const postId of uniquePostIds) {
+    const hash = generateId(source, postId);
+    hashToPostId.set(hash, postId);
+    hashes.push(hash);
+  }
+
+  const { rows } = await query<{ id: string }>(
+    'SELECT id FROM seen_posts WHERE id = ANY($1::text[])',
+    [hashes]
+  );
+
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const postId = hashToPostId.get(row.id);
+    if (postId) seen.add(postId);
+  }
+  return seen;
+}
+
 export async function addFeedItem(item: FeedItemInput): Promise<boolean> {
   const id = generateId(item.source, item.postId);
 

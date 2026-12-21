@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { getPool, query } from './db.js';
 import { logger } from './logger.js';
-import { generateId, isDuplicate } from './dedup.js';
+import { generateId, findSeenPostIds } from './dedup.js';
 import { findLinkThumbnails } from './link-preview.js';
 import { getConfig } from './config.js';
 import { ocrImages } from './ocr.js';
@@ -31,20 +31,31 @@ function collectThreadNodes(post: DigestPost): DigestPost[] {
 /**
  * Filter posts to only include new ones (not already seen).
  * For threaded posts (Bluesky/Mastodon), keep the thread whenever ANY reply
- * in the tree is unseen so new replies in an already-seen thread aren't dropped.
+ * in the tree is unseen so new replies in an already-seen thread aren't dropped,
+ * and mark every already-seen node in kept threads with `metadata.previouslySeen`
+ * so the client can default-collapse intermediate seen posts.
  */
 export async function filterNewPosts(
   posts: DigestPost[],
   source: SourceType
 ): Promise<DigestPost[]> {
+  const allPostIds: string[] = [];
+  for (const post of posts) {
+    for (const node of collectThreadNodes(post)) {
+      allPostIds.push(node.postId);
+    }
+  }
+  const seenPostIds = await findSeenPostIds(source, allPostIds);
+
   const newPosts: DigestPost[] = [];
   for (const post of posts) {
     const nodes = collectThreadNodes(post);
     let hasUnseen = false;
     for (const node of nodes) {
-      if (!(await isDuplicate(source, node.postId))) {
+      if (seenPostIds.has(node.postId)) {
+        node.metadata = { ...(node.metadata ?? {}), previouslySeen: true };
+      } else {
         hasUnseen = true;
-        break;
       }
     }
     if (hasUnseen) {

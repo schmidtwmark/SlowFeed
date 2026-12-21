@@ -254,6 +254,10 @@ struct PostMetadata: Codable {
     /// so the user can see (and react to) failures inside the feed
     /// instead of having to dig through logs.
     let isError: Bool?
+    /// Set on Bluesky/Mastodon thread nodes that already appeared in an earlier
+    /// digest when a thread gains new replies. The client collapses these by
+    /// default except for the thread root and the direct parent of new replies.
+    let previouslySeen: Bool?
 }
 
 // MARK: - Test Poll Response

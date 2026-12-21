@@ -149,6 +149,12 @@ export interface PostMetadata {
    *  client style the post as an error (red accent, warning icon)
    *  instead of as a normal article. */
   isError?: boolean;
+
+  /** Set on Bluesky/Mastodon thread nodes that already appeared in an earlier
+   *  digest (when a thread is re-included because it gained new replies).
+   *  The client collapses these by default except for the thread root and
+   *  the direct parent of any new reply. */
+  previouslySeen?: boolean;
 }
 
 // Digest types
