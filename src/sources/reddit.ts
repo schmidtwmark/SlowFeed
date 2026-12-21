@@ -257,7 +257,11 @@ interface RedditPostJson {
   /** Direct MP4 (fallback_url) when videoUrl is an HLS manifest; the client
    *  uses this for save/share since HLS isn't a downloadable file. */
   videoDownloadUrl: string | null;
+  videoWidth: number | null;
+  videoHeight: number | null;
   previewUrl: string | null;
+  previewWidth: number | null;
+  previewHeight: number | null;
   /** `null` when the JSON didn't include it; otherwise an authoritative count. */
   numComments: number | null;
   /** Reddit's `over_18` flag — true when the subreddit or post is NSFW. */
@@ -326,6 +330,8 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
                 hls_url?: string;
                 dash_url?: string;
                 is_gif?: boolean;
+                width?: number;
+                height?: number;
               };
             };
             secure_media?: {
@@ -334,6 +340,8 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
                 hls_url?: string;
                 dash_url?: string;
                 is_gif?: boolean;
+                width?: number;
+                height?: number;
               };
             };
             crosspost_parent_list?: Array<{
@@ -343,6 +351,8 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
                   hls_url?: string;
                   dash_url?: string;
                   is_gif?: boolean;
+                  width?: number;
+                  height?: number;
                 };
               };
               secure_media?: {
@@ -351,11 +361,13 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
                   hls_url?: string;
                   dash_url?: string;
                   is_gif?: boolean;
+                  width?: number;
+                  height?: number;
                 };
               };
               preview?: {
                 images?: Array<{
-                  source?: { url?: string };
+                  source?: { url?: string; width?: number; height?: number };
                 }>;
               };
               media_metadata?: Record<string, {
@@ -437,13 +449,22 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
       videoUrl = redditVideo.fallback_url.replace(/&amp;/g, '&');
     }
 
-    // Extract preview URL (for videos and other content)
+    const videoWidth = typeof redditVideo?.width === 'number' && redditVideo.width > 0 ? redditVideo.width : null;
+    const videoHeight = typeof redditVideo?.height === 'number' && redditVideo.height > 0 ? redditVideo.height : null;
+
+    // Extract preview URL + dimensions (for images, videos, and link cards)
     let previewUrl: string | null = null;
+    let previewWidth: number | null = null;
+    let previewHeight: number | null = null;
     const previewImages = postData.preview?.images || crosspost?.preview?.images;
     if (previewImages && previewImages.length > 0) {
-      const sourceUrl = previewImages[0]?.source?.url;
-      if (sourceUrl) {
-        previewUrl = sourceUrl.replace(/&amp;/g, '&');
+      const source = previewImages[0]?.source;
+      if (source?.url) {
+        previewUrl = source.url.replace(/&amp;/g, '&');
+      }
+      if (typeof source?.width === 'number' && source.width > 0 && typeof source?.height === 'number' && source.height > 0) {
+        previewWidth = source.width;
+        previewHeight = source.height;
       }
     }
 
@@ -457,7 +478,8 @@ async function fetchPostJson(permalink: string): Promise<RedditPostJson | null> 
     const flairTextColor = postData.link_flair_text_color?.trim() || null;
 
     return {
-      selftextHtml, galleryImageUrls, galleryCaptions, videoUrl, videoDownloadUrl, previewUrl,
+      selftextHtml, galleryImageUrls, galleryCaptions, videoUrl, videoDownloadUrl,
+      videoWidth, videoHeight, previewUrl, previewWidth, previewHeight,
       numComments, isNSFW, flair, flairBackgroundColor, flairTextColor,
     };
   } catch (err) {
@@ -616,10 +638,14 @@ export async function pollReddit(): Promise<DigestPost[]> {
         }
       } else if (post.isImage) {
         // Single image post — Reddit doesn't expose alt text for these, so
-        // leave the field empty.
+        // leave the field empty. Carry preview dimensions when available so
+        // the client reserves the exact aspect ratio before the image loads.
         media.push({
           type: 'image',
           url: post.url,
+          ...(postJson?.previewWidth && postJson?.previewHeight
+            ? { width: postJson.previewWidth, height: postJson.previewHeight }
+            : {}),
         });
       }
 
@@ -629,12 +655,15 @@ export async function pollReddit(): Promise<DigestPost[]> {
       if (post.isVideo) {
         const videoUrl = postJson?.videoUrl;
         const videoPreview = postJson?.previewUrl || post.previewUrl;
+        const vidW = postJson?.videoWidth ?? postJson?.previewWidth ?? null;
+        const vidH = postJson?.videoHeight ?? postJson?.previewHeight ?? null;
 
         if (videoUrl) {
           media.push({
             type: 'video',
             url: videoUrl,
             thumbnailUrl: videoPreview || undefined,
+            ...(vidW && vidH ? { width: vidW, height: vidH } : {}),
             // Present when `url` is HLS: the direct (video-only) MP4 the
             // client downloads for Save/Share, muxing in the audio.
             ...(postJson?.videoDownloadUrl ? { downloadUrl: postJson.videoDownloadUrl } : {}),

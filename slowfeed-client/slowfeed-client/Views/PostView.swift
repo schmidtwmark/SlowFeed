@@ -114,6 +114,8 @@ struct PostView: View {
                     alt: nil,
                     filename: nil,
                     mimeType: nil,
+                    width: nil,
+                    height: nil,
                     downloadUrl: nil
                 ))
             }

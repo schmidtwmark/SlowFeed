@@ -743,10 +743,14 @@ struct MediaView: View {
         // fullsize URL is still what the gallery viewer loads (via
         // onSelectImage → `images`).
         let displayURL = media.thumbnailUrl.flatMap(URL.init(string:)) ?? url
+        let placeholderRatio = media.aspectRatio
+            ?? MediaAspectCache.shared.aspectRatio(for: displayURL)
+            ?? MediaAspectCache.shared.aspectRatio(for: url)
+            ?? (4.0 / 3.0)
         CachedImage(url: displayURL) {
             RoundedRectangle(cornerRadius: 8)
                 .fill(.quaternary)
-                .aspectRatio(4/3, contentMode: .fit)
+                .aspectRatio(placeholderRatio, contentMode: .fit)
         }
         .aspectRatio(contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -899,10 +903,38 @@ struct InlineVideoPlayer: View {
     let media: PostMedia
 
     @Environment(\.openURL) private var openURL
-    /// Falls back to 16:9 until the asset's natural size loads.
-    @State private var aspectRatio: CGFloat = 16.0 / 9.0
+    /// Seeded synchronously from server dimensions or `MediaAspectCache` so
+    /// recycling off-screen rows never resets a vertical video back to 16:9.
+    @State private var aspectRatio: CGFloat
     @State private var generatedPoster: CGImage?
     @State private var showFullscreen = false
+
+    init(media: PostMedia) {
+        self.media = media
+        let thumbURL = media.thumbnailUrl.flatMap(URL.init(string:))
+        let videoURL = MediaOperations.playableVideoURL(for: media.url)
+        let initialRatio = media.aspectRatio
+            ?? thumbURL.flatMap { MediaAspectCache.shared.aspectRatio(for: $0) }
+            ?? videoURL.flatMap { MediaAspectCache.shared.aspectRatio(for: $0) }
+            ?? (16.0 / 9.0)
+        _aspectRatio = State(initialValue: initialRatio)
+    }
+
+    /// True when we already know the video's true aspect ratio (server dims,
+    /// cached thumbnail bitmap, or cached aspect ratio) and don't need to probe
+    /// AVURLAsset tracks just for layout sizing.
+    private var hasKnownAspectRatio: Bool {
+        if media.aspectRatio != nil { return true }
+        if let thumbURL = media.thumbnailUrl.flatMap(URL.init(string:)),
+           ImageCache.shared.image(for: thumbURL) != nil || MediaAspectCache.shared.aspectRatio(for: thumbURL) != nil {
+            return true
+        }
+        if let videoURL = MediaOperations.playableVideoURL(for: media.url),
+           MediaAspectCache.shared.aspectRatio(for: videoURL) != nil {
+            return true
+        }
+        return false
+    }
 
     /// YouTube watch/shorts URLs are HTML pages, not direct streams that
     /// AVPlayer can play — open them in YouTube/Safari instead of a black player.
@@ -926,15 +958,30 @@ struct InlineVideoPlayer: View {
                 }
             }
             .task {
-                guard externalVideoURL == nil,
+                guard externalVideoURL == nil else { return }
+                let needsAspect = !hasKnownAspectRatio
+                let needsPoster = media.thumbnailUrl == nil
+                guard needsAspect || needsPoster,
                       let url = await MediaOperations.resolvePlayableVideoURL(for: media.url) else { return }
                 let fallbackURL = media.downloadUrl.flatMap(MediaOperations.playableVideoURL(for:))
-                if let ratio = await Self.loadAspectRatio(for: url), ratio > 0 {
-                    aspectRatio = ratio
-                } else if let fallbackURL, let ratio = await Self.loadAspectRatio(for: fallbackURL), ratio > 0 {
-                    aspectRatio = ratio
+                if needsAspect {
+                    var resolvedRatio: CGFloat?
+                    if let ratio = await Self.loadAspectRatio(for: url), ratio > 0 {
+                        resolvedRatio = ratio
+                    } else if let fallbackURL, let ratio = await Self.loadAspectRatio(for: fallbackURL), ratio > 0 {
+                        resolvedRatio = ratio
+                    }
+                    if let resolvedRatio {
+                        aspectRatio = resolvedRatio
+                        if let rawVideoURL = MediaOperations.playableVideoURL(for: media.url) {
+                            MediaAspectCache.shared.store(resolvedRatio, for: rawVideoURL)
+                        }
+                        if let thumbURL = media.thumbnailUrl.flatMap(URL.init(string:)) {
+                            MediaAspectCache.shared.store(resolvedRatio, for: thumbURL)
+                        }
+                    }
                 }
-                if media.thumbnailUrl == nil {
+                if needsPoster {
                     if let poster = await Self.generatePoster(for: url) {
                         generatedPoster = poster
                     } else if let fallbackURL {

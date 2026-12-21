@@ -31,6 +31,10 @@ interface MastodonMediaAttachment {
   preview_url?: string;
   remote_url?: string;
   description?: string | null;
+  meta?: {
+    original?: { width?: number; height?: number };
+    small?: { width?: number; height?: number };
+  };
 }
 
 /** Mastodon 4.4+ quote payload. `quoted_status` is only present (non-null)
@@ -116,12 +120,17 @@ function mapMedia(attachments: MastodonMediaAttachment[]): PostMedia[] {
   const out: PostMedia[] = [];
   for (const a of attachments) {
     const alt = a.description?.trim() || undefined;
+    const rawDims = a.meta?.original ?? a.meta?.small;
+    const dims = rawDims?.width && rawDims?.height && rawDims.width > 0 && rawDims.height > 0
+      ? { width: rawDims.width, height: rawDims.height }
+      : {};
     if (a.type === 'image') {
       out.push({
         type: 'image',
         url: a.url,
         thumbnailUrl: a.preview_url,
         alt,
+        ...dims,
       });
     } else if (a.type === 'video' || a.type === 'gifv') {
       out.push({
@@ -129,6 +138,7 @@ function mapMedia(attachments: MastodonMediaAttachment[]): PostMedia[] {
         url: a.url,
         thumbnailUrl: a.preview_url,
         alt,
+        ...dims,
       });
     }
     // `audio` / `unknown` intentionally skipped — we don't render those yet.

@@ -59,6 +59,9 @@ function extractImagesFromEmbed(imageView: AppBskyEmbedImages.View): PostMedia[]
     url: image.fullsize || image.thumb,
     thumbnailUrl: image.thumb,
     alt: image.alt || undefined,
+    ...(image.aspectRatio && image.aspectRatio.width > 0 && image.aspectRatio.height > 0
+      ? { width: image.aspectRatio.width, height: image.aspectRatio.height }
+      : {}),
   }));
 }
 
@@ -76,6 +79,7 @@ interface GalleryEmbedView {
     thumb?: string;
     playlist?: string;
     alt?: string;
+    aspectRatio?: { width?: number; height?: number };
   }>;
 }
 
@@ -91,12 +95,17 @@ function asGalleryEmbedView(embed: unknown): GalleryEmbedView | null {
 function extractGalleryFromEmbed(galleryView: GalleryEmbedView): PostMedia[] {
   const result: PostMedia[] = [];
   for (const item of galleryView.items) {
+    const dims = item.aspectRatio?.width && item.aspectRatio?.height
+      && item.aspectRatio.width > 0 && item.aspectRatio.height > 0
+      ? { width: item.aspectRatio.width, height: item.aspectRatio.height }
+      : {};
     if (item.playlist) {
       result.push({
         type: 'video',
         url: item.playlist,
         thumbnailUrl: item.thumbnail || item.thumb || undefined,
         alt: item.alt || undefined,
+        ...dims,
       });
     } else {
       const thumb = item.thumbnail || item.thumb;
@@ -107,6 +116,7 @@ function extractGalleryFromEmbed(galleryView: GalleryEmbedView): PostMedia[] {
           url,
           thumbnailUrl: thumb,
           alt: item.alt || undefined,
+          ...dims,
         });
       }
     }
@@ -125,6 +135,9 @@ function extractVideo(videoView: AppBskyEmbedVideo.View): PostMedia {
     url: videoView.playlist,
     thumbnailUrl: videoView.thumbnail || undefined,
     alt: videoView.alt || undefined,
+    ...(videoView.aspectRatio && videoView.aspectRatio.width > 0 && videoView.aspectRatio.height > 0
+      ? { width: videoView.aspectRatio.width, height: videoView.aspectRatio.height }
+      : {}),
   };
 }
 

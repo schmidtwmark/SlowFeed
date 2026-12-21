@@ -173,10 +173,21 @@ struct PostMedia: Codable {
     let alt: String?
     let filename: String?
     let mimeType: String?
+    let width: Double?
+    let height: Double?
     /// Direct downloadable file when `url` is a streaming manifest (Reddit
     /// videos play via HLS, which can't be saved as a file). Video-only MP4
     /// for Reddit — `MediaOperations` muxes in the audio when saving.
     let downloadUrl: String?
+
+    /// Server-reported aspect ratio (`width / height`), when valid dimensions
+    /// were captured at poll time. Lets the client size placeholders accurately
+    /// on frame 0 so scrolling up never jumps as media loads above the viewport.
+    var aspectRatio: CGFloat? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        let ratio = CGFloat(width / height)
+        return ratio.isFinite && ratio > 0 ? ratio : nil
+    }
 }
 
 struct PostLink: Codable {

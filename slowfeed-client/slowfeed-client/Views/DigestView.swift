@@ -25,6 +25,36 @@ typealias PlatformImage = NSImage
 typealias PlatformImage = UIImage
 #endif
 
+/// Lightweight, never-evicted session cache of measured media aspect ratios
+/// (`width / height`). Decoded bitmaps in `ImageCache` can be evicted under
+/// memory pressure and `LazyVStack` resets local `@State` when rows scroll
+/// off-screen; keeping the 8-byte aspect ratio here ensures scrolling back up
+/// renders every image, video, and link card at its exact height on frame 0.
+final class MediaAspectCache: @unchecked Sendable {
+    static let shared = MediaAspectCache()
+
+    private let lock = NSLock()
+    private var ratios: [URL: CGFloat] = [:]
+
+    func aspectRatio(for url: URL) -> CGFloat? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ratios[url]
+    }
+
+    func store(_ ratio: CGFloat, for url: URL) {
+        guard ratio.isFinite, ratio > 0 else { return }
+        lock.lock()
+        ratios[url] = ratio
+        lock.unlock()
+    }
+
+    func store(size: CGSize, for url: URL) {
+        guard size.width > 0, size.height > 0 else { return }
+        store(size.width / size.height, for: url)
+    }
+}
+
 final class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSURL, PlatformImage>()
@@ -39,6 +69,7 @@ final class ImageCache {
 
     func store(_ image: PlatformImage, for url: URL) {
         cache.setObject(image, forKey: url as NSURL)
+        MediaAspectCache.shared.store(size: image.size, for: url)
     }
 }
 
@@ -332,17 +363,30 @@ struct DigestView: View {
                                 // grouping by feed (every post's header
                                 // chip already shows the feed title).
                                 ForEach(posts) { post in
-                                    PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer, onOpenReader: openRSSReader)
-                                        .id(post.postId)
-                                    Divider()
+                                    DigestPostRow(
+                                        post: post,
+                                        source: digest.source,
+                                        digestId: digest.id,
+                                        imageNamespace: imageNamespace,
+                                        onSelectImage: openImageViewer,
+                                        onOpenReader: openRSSReader
+                                    )
+                                    .equatable()
+                                    .id(post.postId)
                                 }
                             } else if digest.source == .reddit || digest.source == .discord {
                                 GroupedPostsView(posts: posts, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
                             } else {
                                 ForEach(posts) { post in
-                                    PostView(post: post, source: digest.source, digestId: digest.id, imageNamespace: imageNamespace, onSelectImage: openImageViewer)
-                                        .id(post.postId)
-                                    Divider()
+                                    DigestPostRow(
+                                        post: post,
+                                        source: digest.source,
+                                        digestId: digest.id,
+                                        imageNamespace: imageNamespace,
+                                        onSelectImage: openImageViewer
+                                    )
+                                    .equatable()
+                                    .id(post.postId)
                                 }
                             }
                         }
@@ -947,12 +991,66 @@ private struct PostGroup: Identifiable {
     var id: String { name }
 }
 
+/// Single-element `Equatable` wrapper for a post card + its trailing divider.
+///
+/// Wrapping both into one view gives `.scrollTargetLayout()` a clean 1-to-1
+/// mapping of children to post IDs (no bare untagged `Divider()` views between
+/// rows), and `Equatable` skips re-evaluating unchanged rows when `$scrollPosition`
+/// crosses a post boundary while scrolling.
+private struct DigestPostRow: View, Equatable {
+    let post: DigestPost
+    let source: SourceType
+    let digestId: String?
+    var imageNamespace: Namespace.ID?
+    var onSelectImage: (([PostMedia], Int) -> Void)?
+    var onOpenReader: ((DigestPost) -> Void)?
+
+    static func == (lhs: DigestPostRow, rhs: DigestPostRow) -> Bool {
+        lhs.post.postId == rhs.post.postId
+            && lhs.source == rhs.source
+            && lhs.digestId == rhs.digestId
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PostView(
+                post: post,
+                source: source,
+                digestId: digestId,
+                imageNamespace: imageNamespace,
+                onSelectImage: onSelectImage,
+                onOpenReader: onOpenReader
+            )
+            Divider()
+        }
+    }
+}
+
 struct GroupedPostsView: View {
-    let posts: [DigestPost]
-    var source: SourceType
+    private let orderedPosts: [DigestPost]
+    let source: SourceType
     var digestId: String?
     var imageNamespace: Namespace.ID?
     var onSelectImage: (([PostMedia], Int) -> Void)?
+
+    init(
+        posts: [DigestPost],
+        source: SourceType,
+        digestId: String? = nil,
+        imageNamespace: Namespace.ID? = nil,
+        onSelectImage: (([PostMedia], Int) -> Void)? = nil
+    ) {
+        // Precompute the flat grouped ordering once in init rather than
+        // rendering nested `ForEach(groups) { ForEach(group.posts) }` inside
+        // `LazyVStack`. Nested ForEach inside a lazy stack causes SwiftUI to
+        // estimate/materialize entire subreddit groups at once when scrolling
+        // up across group boundaries, producing big viewport jumps.
+        self.orderedPosts = Self.orderedGroups(posts: posts, source: source).flatMap(\.posts)
+        self.source = source
+        self.digestId = digestId
+        self.imageNamespace = imageNamespace
+        self.onSelectImage = onSelectImage
+    }
 
     fileprivate static func orderedGroups(posts: [DigestPost], source: SourceType) -> [PostGroup] {
         var groupMap: [(key: String, posts: [DigestPost])] = []
@@ -978,21 +1076,20 @@ struct GroupedPostsView: View {
         return groupMap.map { PostGroup(name: $0.key, posts: source == .discord ? $0.posts.sorted { ($0.publishedAt ?? .distantPast) < ($1.publishedAt ?? .distantPast) } : $0.posts) }
     }
 
-    private var groups: [PostGroup] {
-        Self.orderedGroups(posts: posts, source: source)
-    }
-
     var body: some View {
         // The grouping still matters for ordering (posts from the same
-        // subreddit/channel stay adjacent), but no visible header — each post
-        // already carries its own chip in the header, so a label row on top
-        // was just noise.
-        ForEach(groups) { group in
-            ForEach(group.posts) { post in
-                PostView(post: post, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
-                    .id(post.postId)
-                Divider()
-            }
+        // subreddit/channel stay adjacent), rendered in a single flat ForEach
+        // so LazyVStack tracks each post's height individually.
+        ForEach(orderedPosts) { post in
+            DigestPostRow(
+                post: post,
+                source: source,
+                digestId: digestId,
+                imageNamespace: imageNamespace,
+                onSelectImage: onSelectImage
+            )
+            .equatable()
+            .id(post.postId)
         }
     }
 }
@@ -1345,6 +1442,64 @@ struct QuotedPostBubble: View {
 
 // MARK: - Link Card View
 
+/// Preview image inside a link card / embed. Seeds synchronously from
+/// `ImageCache`, reserves a stable placeholder height while loading (using
+/// `MediaAspectCache` when previously measured) so cards above the viewport
+/// don't pop from 0pt → 150pt during upward scrolling, and collapses cleanly
+/// if the image fails to load.
+private struct LinkCardImage: View {
+    let url: URL
+    let cornerRadius: CGFloat
+    let maxHeight: CGFloat
+
+    @State private var image: PlatformImage?
+    @State private var resolved: Bool
+
+    init(url: URL, cornerRadius: CGFloat = 6, maxHeight: CGFloat = 150) {
+        self.url = url
+        self.cornerRadius = cornerRadius
+        self.maxHeight = maxHeight
+        let cached = ImageCache.shared.image(for: url)
+        _image = State(initialValue: cached)
+        _resolved = State(initialValue: cached != nil)
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                #if os(macOS)
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .frame(maxHeight: maxHeight)
+                #else
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .frame(maxHeight: maxHeight)
+                #endif
+            } else if !resolved {
+                let ratio = MediaAspectCache.shared.aspectRatio(for: url) ?? (16.0 / 9.0)
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(.quaternary)
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .frame(maxHeight: maxHeight)
+            }
+        }
+        .task(id: url) {
+            if let cached = ImageCache.shared.image(for: url) {
+                image = cached
+                resolved = true
+                return
+            }
+            image = await ImageLoader.shared.image(for: url)
+            resolved = true
+        }
+    }
+}
+
 struct LinkCardView: View {
     let link: PostLink
 
@@ -1356,10 +1511,7 @@ struct LinkCardView: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 if let imageUrl = link.imageUrl, let url = URL(string: imageUrl) {
-                    CachedImage(url: url) { EmptyView() }
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .frame(maxHeight: 150)
+                    LinkCardImage(url: url, cornerRadius: 6, maxHeight: 150)
                 }
 
                 Text(link.title ?? link.url)
@@ -1468,10 +1620,11 @@ struct EmbedView: View {
             }
 
             if let imageUrl = embed.imageUrl, let url = URL(string: imageUrl) {
+                let placeholderRatio = MediaAspectCache.shared.aspectRatio(for: url) ?? (16.0 / 9.0)
                 CachedImage(url: url) {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(.quaternary)
-                        .aspectRatio(16/9, contentMode: .fit)
+                        .aspectRatio(placeholderRatio, contentMode: .fit)
                 }
                 .aspectRatio(contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -1509,10 +1662,7 @@ struct EmbedView: View {
             }
 
             if let imageUrl = embed.imageUrl, let url = URL(string: imageUrl) {
-                CachedImage(url: url) { EmptyView() }
-                    .aspectRatio(contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .frame(maxHeight: 150)
+                LinkCardImage(url: url, cornerRadius: 4, maxHeight: 150)
             }
         }
         .padding(8)

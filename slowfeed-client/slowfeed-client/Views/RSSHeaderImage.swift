@@ -32,7 +32,15 @@ struct RSSHeaderImage: View {
 
     @State private var image: PlatformImage?
     /// True once the first load attempt finished (success or failure).
-    @State private var resolved = false
+    @State private var resolved: Bool
+
+    init(urlString: String, style: RSSImageStyle) {
+        self.urlString = urlString
+        self.style = style
+        let cached = URL(string: urlString).flatMap { ImageCache.shared.image(for: $0) }
+        _image = State(initialValue: cached)
+        _resolved = State(initialValue: cached != nil)
+    }
 
     private var url: URL? { URL(string: urlString) }
 
@@ -84,12 +92,19 @@ struct RSSHeaderImage: View {
                 .fill(.quaternary)
                 .frame(width: 88, height: 88)
         case .full:
-            // Short strip, not a 16:9 block — it exists for a moment while
-            // the image loads; a giant reserved box reads as a broken post.
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.quaternary)
-                .frame(maxWidth: 600)
-                .frame(height: 120)
+            if let url, let ratio = MediaAspectCache.shared.aspectRatio(for: url) {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(.quaternary)
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .frame(maxWidth: 600, maxHeight: 500)
+            } else {
+                // Short strip, not a 16:9 block — it exists for a moment while
+                // the image loads; a giant reserved box reads as a broken post.
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(.quaternary)
+                    .frame(maxWidth: 600)
+                    .frame(height: 120)
+            }
         }
     }
 }
