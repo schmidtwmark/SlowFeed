@@ -180,6 +180,11 @@ struct DigestView: View {
     /// post ID (not the class) keeps Hashable conformance trivial and
     /// avoids re-pushing on view re-evaluation.
     @State private var readerPostId: String?
+    /// Group IDs of previously-seen Bluesky/Mastodon reply runs that the user
+    /// has tapped to expand. Owned here (outside `ScrollView`/`LazyVStack`) so
+    /// expanding a group updates the top-level `ForEach` data array directly
+    /// instead of toggling a nested `ForEach` inside a lazy stack.
+    @State private var expandedCollapsedGroupIds: Set<String> = []
 
     init(digest: Digest, initialScrollState: DigestInitialScrollState = .top) {
         self.digest = digest
@@ -355,7 +360,15 @@ struct DigestView: View {
                                     imageNamespace: imageNamespace,
                                     onSelectImage: openImageViewer,
                                     collapsePreviouslySeen: true,
-                                    autoExpandPostId: appState.pendingScrollPostId ?? appState.focusedPostId
+                                    expandedGroupIds: expandedCollapsedGroupIds,
+                                    autoExpandPostId: appState.pendingScrollPostId ?? appState.focusedPostId,
+                                    onExpandGroup: { groupId in
+                                        hasUserInteracted = true
+                                        pinnedToBottom = false
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            _ = expandedCollapsedGroupIds.insert(groupId)
+                                        }
+                                    }
                                 )
                             } else if digest.source == .rss {
                                 // RSS items are already in reverse-chron
@@ -474,6 +487,10 @@ struct DigestView: View {
                 guard let newId, appState.keyboardFocusPane == .posts else { return }
                 hasUserInteracted = true
                 pinnedToBottom = false
+                if isThreadedSource, let posts = digest.posts,
+                   let groupId = BlueskyThreadedView.collapsedGroupId(containing: newId, in: posts) {
+                    expandedCollapsedGroupIds.insert(groupId)
+                }
                 if isCurrentlyAtBottom && newId != allPostIds.last {
                     isCurrentlyAtBottom = false
                     appState.recordAtBottom(digestId: digest.id, atBottom: false)
@@ -860,6 +877,10 @@ struct DigestView: View {
         guard let target = appState.pendingScrollPostId, allPostIds.contains(target) else {
             return false
         }
+        if isThreadedSource, let posts = digest.posts,
+           let groupId = BlueskyThreadedView.collapsedGroupId(containing: target, in: posts) {
+            expandedCollapsedGroupIds.insert(groupId)
+        }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
@@ -1112,14 +1133,18 @@ private struct FlatThreadItem: Identifiable {
 /// A display element in a flattened thread list: either a single visible post
 /// or a contiguous run of previously-seen intermediate posts collapsed behind
 /// a tap-to-expand disclosure row.
+///
+/// Collapsed groups use a distinct `"collapsed-<groupId>"` ID so they never
+/// collide with the expanded posts' `postId`s inside `LazyVStack` /
+/// `.scrollTargetLayout()`.
 private enum ThreadDisplaySegment: Identifiable {
     case post(FlatThreadItem)
-    case collapsedGroup(id: String, items: [FlatThreadItem], depth: Int)
+    case collapsedGroup(groupId: String, items: [FlatThreadItem], depth: Int)
 
     var id: String {
         switch self {
         case .post(let item): return item.id
-        case .collapsedGroup(let id, _, _): return id
+        case .collapsedGroup(let groupId, _, _): return "collapsed-\(groupId)"
         }
     }
 }
@@ -1151,7 +1176,17 @@ private func flattenThread(_ post: DigestPost, depth: Int = 0, maxDepth: Int = 1
 
 /// Group consecutive `isCollapsibleSeen` items into collapsed runs so a thread
 /// that gained new replies shows: root → [N earlier replies] → parent → new replies.
-private func buildThreadSegments(from items: [FlatThreadItem], collapsePreviouslySeen: Bool) -> [ThreadDisplaySegment] {
+///
+/// Groups that are expanded (in `expandedGroupIds` or containing
+/// `autoExpandPostId`) are spliced directly into the flat segment list as
+/// individual `.post` entries so `LazyVStack`'s top-level `ForEach` always
+/// produces exactly one view per element with no nested `ForEach`.
+private func buildThreadSegments(
+    from items: [FlatThreadItem],
+    collapsePreviouslySeen: Bool,
+    expandedGroupIds: Set<String> = [],
+    autoExpandPostId: String? = nil
+) -> [ThreadDisplaySegment] {
     guard collapsePreviouslySeen else {
         return items.map { .post($0) }
     }
@@ -1160,7 +1195,14 @@ private func buildThreadSegments(from items: [FlatThreadItem], collapsePreviousl
 
     func flushRun() {
         guard !run.isEmpty else { return }
-        segments.append(.collapsedGroup(id: run[0].id, items: run, depth: run[0].depth))
+        let groupId = run[0].id
+        let isExpanded = expandedGroupIds.contains(groupId)
+            || (autoExpandPostId != nil && run.contains(where: { $0.id == autoExpandPostId }))
+        if isExpanded {
+            segments.append(contentsOf: run.map { .post($0) })
+        } else {
+            segments.append(.collapsedGroup(groupId: groupId, items: run, depth: run[0].depth))
+        }
         run.removeAll(keepingCapacity: true)
     }
 
@@ -1183,35 +1225,55 @@ struct BlueskyThreadedView: View {
     var digestId: String?
     var imageNamespace: Namespace.ID?
     var onSelectImage: (([PostMedia], Int) -> Void)?
-    /// Optional target post ID (e.g. from search deep-link or keyboard focus).
-    /// Any collapsed group containing this post auto-expands so scroll/focus
-    /// can always land on it.
-    var autoExpandPostId: String?
+    var onExpandGroup: ((String) -> Void)?
 
-    @State private var expandedGroupIdsByDigest: [String: Set<String>] = [:]
-
-    init(posts: [DigestPost], source: SourceType = .bluesky, digestId: String? = nil,
-         imageNamespace: Namespace.ID? = nil, onSelectImage: (([PostMedia], Int) -> Void)? = nil,
-         collapsePreviouslySeen: Bool = false, autoExpandPostId: String? = nil) {
-        // Flatten the thread once, here — not on every body evaluation. The
-        // old code recomputed `flatItems` AND `flatItems.first` *inside* the
-        // ForEach, so the whole tree was re-flattened for every row: O(n^2)
-        // flatten work per render, a real scroll-stutter source on long
-        // threads.
-        let rawFlat = posts.flatMap { flattenThread($0) }
-        var seenIds = Set<String>()
-        let flat = rawFlat.filter { seenIds.insert($0.post.postId).inserted }
-        self.segments = buildThreadSegments(from: flat, collapsePreviouslySeen: collapsePreviouslySeen)
+    init(
+        posts: [DigestPost],
+        source: SourceType = .bluesky,
+        digestId: String? = nil,
+        imageNamespace: Namespace.ID? = nil,
+        onSelectImage: (([PostMedia], Int) -> Void)? = nil,
+        collapsePreviouslySeen: Bool = false,
+        expandedGroupIds: Set<String> = [],
+        autoExpandPostId: String? = nil,
+        onExpandGroup: ((String) -> Void)? = nil
+    ) {
+        let flat = Self.deduplicatedFlatItems(from: posts)
+        self.segments = buildThreadSegments(
+            from: flat,
+            collapsePreviouslySeen: collapsePreviouslySeen,
+            expandedGroupIds: expandedGroupIds,
+            autoExpandPostId: autoExpandPostId
+        )
         self.firstPostId = flat.first?.post.postId
         self.source = source
         self.digestId = digestId
         self.imageNamespace = imageNamespace
         self.onSelectImage = onSelectImage
-        self.autoExpandPostId = autoExpandPostId
+        self.onExpandGroup = onExpandGroup
+    }
+
+    private static func deduplicatedFlatItems(from posts: [DigestPost]) -> [FlatThreadItem] {
+        let rawFlat = posts.flatMap { flattenThread($0) }
+        var seenIds = Set<String>()
+        return rawFlat.filter { seenIds.insert($0.post.postId).inserted }
+    }
+
+    /// Returns the collapsed group ID containing `postId`, if `postId` belongs
+    /// to a collapsible previously-seen run in `posts`.
+    static func collapsedGroupId(containing postId: String, in posts: [DigestPost]) -> String? {
+        let flat = deduplicatedFlatItems(from: posts)
+        let baseSegments = buildThreadSegments(from: flat, collapsePreviouslySeen: true)
+        for segment in baseSegments {
+            if case .collapsedGroup(let groupId, let items, _) = segment,
+               items.contains(where: { $0.id == postId }) {
+                return groupId
+            }
+        }
+        return nil
     }
 
     var body: some View {
-        let digestKey = digestId ?? ""
         ForEach(segments) { segment in
             switch segment {
             case .post(let item):
@@ -1225,27 +1287,10 @@ struct BlueskyThreadedView: View {
                 .id(item.post.postId)
 
             case .collapsedGroup(let groupId, let groupItems, let depth):
-                let isAutoExpanded = autoExpandPostId != nil && groupItems.contains(where: { $0.id == autoExpandPostId })
-                let isExpanded = (expandedGroupIdsByDigest[digestKey]?.contains(groupId) == true) || isAutoExpanded
-                if isExpanded {
-                    ForEach(groupItems) { item in
-                        BlueskyFlatPostRow(item: item, source: source, digestId: digestId, imageNamespace: imageNamespace, onSelectImage: onSelectImage)
-                            .equatable()
-                            .id(item.post.postId)
-                            .onAppear {
-                                if isAutoExpanded {
-                                    expandedGroupIdsByDigest[digestKey, default: []].insert(groupId)
-                                }
-                            }
-                    }
-                } else {
-                    CollapsedThreadGroupRow(items: groupItems, depth: depth) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            expandedGroupIdsByDigest[digestKey, default: []].insert(groupId)
-                        }
-                    }
-                    .id(groupId)
+                CollapsedThreadGroupRow(items: groupItems, depth: depth) {
+                    onExpandGroup?(groupId)
                 }
+                .id(segment.id)
             }
         }
         Divider()
@@ -1305,6 +1350,7 @@ private struct CollapsedThreadGroupRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(Rectangle())
         .accessibilityLabel("Show \(summaryText)")
     }
 }
